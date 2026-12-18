@@ -13,6 +13,8 @@ if (typeof window !== 'undefined') {
 export interface NeuralRunOptions {
   onProgress?: (fraction: number, statusText: string) => void;
   signal?: AbortSignal;
+  attenuationLimit?: number;
+  postFilterBeta?: number;
 }
 
 export interface NeuralRunOutput {
@@ -426,8 +428,11 @@ async function runDeepFilterNet3(
   options?: NeuralRunOptions
 ): Promise<NeuralRunOutput> {
   const assetPath = GATE0_MODELS.deepfilternet3.bundledAssetPath || '/models/df_bg.wasm';
+  const attenLim = options?.attenuationLimit ?? 28;
+  const postFilterBeta = options?.postFilterBeta ?? 0.02;
   options?.onProgress?.(0.02, 'Initializing DeepFilterNet3 libDF WASM...');
-  const df = await DeepFilter.create({ wasmUrl: assetPath, attenuationLimit: 100 });
+  const df = await DeepFilter.create({ wasmUrl: assetPath, attenuationLimit: attenLim });
+  df.setPostFilterBeta(postFilterBeta);
   try {
     const frameLen = df.frameLength; // 480 samples (10 ms @ 48 kHz)
     const delaySamples = frameLen * 3; // 1440 samples = 30.0 ms measured algorithmic delay
@@ -470,7 +475,7 @@ async function runDeepFilterNet3(
       avgBlockMs: computeMs / Math.max(1, numFrames),
       frameBudgetMs: (frameLen / 48000) * 1000,
       algorithmicLatencyMs: (delaySamples / 48000) * 1000,
-      runtimeLabel: 'DeepFilterNet3 libDF WASM (48 kHz)',
+      runtimeLabel: `DeepFilterNet3 libDF WASM (48 kHz · ${attenLim} dB · PF ${postFilterBeta.toFixed(2)})`,
     };
   } finally {
     df.destroy();
