@@ -32,6 +32,7 @@ async function setState(patch) {
     active: false,
     bypass: false,
     model: 'deepfilternet3',
+    runtimeLabel: 'Idle',
     tabId: null,
     avgBlockMs: 0,
     deltaMs: 0,
@@ -57,6 +58,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await ensureOffscreenDocument();
         const stored = await chrome.storage.local.get({ bypass: false, model: 'deepfilternet3' });
 
+        await setState({
+          active: true,
+          tabId: tab.id,
+          runtimeLabel: stored.model === 'causal-mid-side-dsp' ? 'Causal Stereo M/S DSP (0.00 MB)' : 'Initializing DeepFilterNet3 WASM...',
+          watchdogTripped: false,
+          lastError: null,
+        });
+
         await chrome.runtime.sendMessage({
           type: 'OFFSCREEN_START',
           streamId,
@@ -64,12 +73,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           model: stored.model,
         });
 
-        await setState({
-          active: true,
-          tabId: tab.id,
-          watchdogTripped: false,
-          lastError: null,
-        });
         sendResponse({ ok: true });
       } else if (msg.type === 'RESTORE_ORIGINAL') {
         try {
@@ -82,6 +85,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           active: false,
           tabId: null,
           bypass: false,
+          runtimeLabel: 'Idle',
           avgBlockMs: 0,
           deltaMs: 0,
           watchdogTripped: false,
@@ -110,10 +114,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           // Not active yet
         }
         sendResponse({ ok: true });
+      } else if (msg.type === 'OFFSCREEN_STATUS') {
+        await setState({
+          runtimeLabel: msg.runtimeLabel || 'Active',
+          lastError: msg.lastError ?? null,
+        });
+        sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
         await setState({
           avgBlockMs: msg.avgBlockMs,
           deltaMs: msg.deltaMs,
+          ...(msg.runtimeLabel ? { runtimeLabel: msg.runtimeLabel } : {}),
         });
         sendResponse({ ok: true });
       } else if (msg.type === 'WATCHDOG_TRIPPED') {
