@@ -81,11 +81,9 @@
     <h1>Keep Voice Live</h1>
     <p class="sub">100% local MV3 spike · zero cloud</p>
 
-    <select id="modelSelect" aria-label="Gate-0 Engine">
-      <option value="deepfilternet3">DeepFilterNet3 (Primary)</option>
-      <option value="fastenhancer-l-48k">FastEnhancer-L 48k</option>
-      <option value="gtcrn">GTCRN (0.52 MB Fallback)</option>
-      <option value="causal-mid-side-dsp">Causal Stereo M/S DSP</option>
+    <select id="modelSelect" aria-label="Live Extension Engine">
+      <option value="deepfilternet3">DeepFilterNet3 (Real 48 kHz WASM)</option>
+      <option value="causal-mid-side-dsp">Causal Stereo M/S DSP (0.00 MB Baseline)</option>
     </select>
 
     <div class="row">
@@ -99,6 +97,7 @@
 
     <div class="metrics" id="metricsBox">
       State: Idle<br />
+      Runtime: —<br />
       Bypass vs Filtered Delta: —<br />
       Silence Watchdog: Ready
     </div>
