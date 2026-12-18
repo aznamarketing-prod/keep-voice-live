@@ -11,6 +11,8 @@ const DEFAULT_SETTINGS = {
   sideCutEnabled: true,
   attenuationLimit: 28, // Provisional starting point pending Gate 1 18/28/40/100 dB sweep
   postFilterBeta: 0.02,
+  levelerEnabled: true,
+  dryBlendPct: 0,
 };
 
 const DEFAULT_SESSION = {
@@ -22,7 +24,14 @@ const DEFAULT_SESSION = {
   sampleRateMismatch: false,
   avgFrameMs: 0,
   estimatedDeltaMs: 0,
+  arrivalP50Ms: 0,
+  arrivalP99Ms: 0,
+  arrivalMaxMs: 0,
+  targetBufferFrames: 2,
   underrunCount: 0,
+  levelerPhase: 'off',
+  levelerRefDb: null,
+  levelerGainDb: 0,
   workerStallTripped: false,
   watchdogReason: null,
   drmSilentInput: false,
@@ -136,7 +145,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               : 'Starting DeepFilterNet3 Worker WASM...',
           avgFrameMs: 0,
           estimatedDeltaMs: 0,
+          arrivalP50Ms: 0,
+          arrivalP99Ms: 0,
+          arrivalMaxMs: 0,
+          targetBufferFrames: 2,
           underrunCount: 0,
+          levelerPhase: settings.levelerEnabled !== false ? 'learning' : 'off',
+          levelerRefDb: null,
+          levelerGainDb: 0,
           workerStallTripped: false,
           watchdogReason: null,
           drmSilentInput: false,
@@ -151,6 +167,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           sideCutEnabled: settings.sideCutEnabled,
           attenuationLimit: settings.attenuationLimit,
           postFilterBeta: settings.postFilterBeta,
+          levelerEnabled: settings.levelerEnabled,
+          dryBlendPct: settings.dryBlendPct,
         });
 
         sendResponse({ ok: true });
@@ -197,6 +215,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.sideCutEnabled === 'boolean') patch.sideCutEnabled = msg.sideCutEnabled;
         if (typeof msg.attenuationLimit === 'number') patch.attenuationLimit = msg.attenuationLimit;
         if (typeof msg.postFilterBeta === 'number') patch.postFilterBeta = msg.postFilterBeta;
+        if (typeof msg.levelerEnabled === 'boolean') patch.levelerEnabled = msg.levelerEnabled;
+        if (typeof msg.dryBlendPct === 'number') {
+          patch.dryBlendPct = Math.max(0, Math.min(25, msg.dryBlendPct));
+        }
         await saveSettings(patch);
         if (telemetryPorts.size > 0) {
           broadcastSnapshot(await getFullSnapshot());
@@ -222,7 +244,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await updateSession({
           avgFrameMs: msg.avgFrameMs,
           estimatedDeltaMs: msg.estimatedDeltaMs,
+          arrivalP50Ms: msg.arrivalP50Ms ?? 0,
+          arrivalP99Ms: msg.arrivalP99Ms ?? 0,
+          arrivalMaxMs: msg.arrivalMaxMs ?? 0,
+          targetBufferFrames: msg.targetBufferFrames ?? 2,
           underrunCount: msg.underrunCount || 0,
+          levelerPhase: msg.levelerPhase || 'off',
+          levelerRefDb: msg.levelerRefDb ?? null,
+          levelerGainDb: msg.levelerGainDb ?? 0,
           drmSilentInput: Boolean(msg.drmSilentInput),
           sampleRate: msg.sampleRate ?? null,
           sampleRateMismatch: Boolean(msg.sampleRateMismatch),

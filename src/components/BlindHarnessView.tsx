@@ -84,6 +84,10 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
   const [sideCutEnabled, setSideCutEnabled] = useState(true);
   const [attenuationLimit, setAttenuationLimit] = useState<number>(28);
   const [postFilterBeta, setPostFilterBeta] = useState<number>(0.02);
+  // Gate 1 anti-confounding: Loudness-Match A/B defaults ON; Auto-Leveler defaults OFF as a separate variable
+  const [loudnessMatchAB, setLoudnessMatchAB] = useState(true);
+  const [levelerEnabled, setLevelerEnabled] = useState(false);
+  const [dryBlendPct, setDryBlendPct] = useState<number>(0);
 
   // Draft rubric fields for active clip + model + listener
   const [draftBgReduced, setDraftBgReduced] = useState<boolean | null>(null);
@@ -174,7 +178,7 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
         if (cancelled) return;
         setOrigBuffers(bufs);
 
-        const cacheKey = `${selectedClip.id}::${selectedModelId}::${activeWeightMode}::${activeWeightFile}::sc${sideCutEnabled ? 1 : 0}::att${attenuationLimit}::pf${postFilterBeta.toFixed(2)}`;
+        const cacheKey = `${selectedClip.id}::${selectedModelId}::${activeWeightMode}::${activeWeightFile}::sc${sideCutEnabled ? 1 : 0}::att${attenuationLimit}::pf${postFilterBeta.toFixed(2)}::lv${levelerEnabled ? 1 : 0}::db${dryBlendPct}`;
         const res = await processStereoWithEngine(
           selectedModelId,
           bufs.left,
@@ -186,6 +190,8 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
             sideCutEnabled,
             attenuationLimit,
             postFilterBeta,
+            levelerEnabled,
+            dryBlendPct,
             onProgress: (fraction, statusText) => {
               if (!cancelled) {
                 const label = blindMode
@@ -227,6 +233,8 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
     sideCutEnabled,
     attenuationLimit,
     postFilterBeta,
+    levelerEnabled,
+    dryBlendPct,
   ]);
 
   const stopSources = useCallback(() => {
@@ -255,6 +263,34 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
     playOffsetRef.current = 0;
   }, [selectedClipId, stopSources]);
 
+  // Compute active-RMS loudness match gain so louder outputs cannot bias Gate 1 blind A/B scores
+  const loudnessMatchGain = useMemo(() => {
+    if (!origBuffers || !processingResult) return 1.0;
+    const calcActiveRms = (a: Float32Array, b?: Float32Array) => {
+      const step = 480;
+      let sum = 0;
+      let activeFrames = 0;
+      for (let i = 0; i + step <= a.length; i += step) {
+        let sq = 0;
+        for (let k = 0; k < step; k++) {
+          const s = b ? 0.5 * (a[i + k] + b[i + k]) : a[i + k];
+          sq += s * s;
+        }
+        const rms = Math.sqrt(sq / step);
+        if (rms > 0.01) {
+          sum += sq / step;
+          activeFrames++;
+        }
+      }
+      return activeFrames > 0 ? Math.sqrt(sum / activeFrames) : 0;
+    };
+    const origRms = calcActiveRms(origBuffers.left, origBuffers.right);
+    const procRms = calcActiveRms(processingResult.left);
+    if (origRms <= 1e-5 || procRms <= 1e-5) return 1.0;
+    // Clamp compensation safely within [-9 dB, +9 dB]
+    return Math.max(0.355, Math.min(2.82, origRms / procRms));
+  }, [origBuffers, processingResult]);
+
   // Update channel routing gains seamlessly
   const applyChannelGains = useCallback(
     (channel: 'original' | 'processed' | 'worklet') => {
@@ -262,8 +298,9 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
       if (!ctx) return;
       const now = ctx.currentTime;
       const fade = 0.015;
+      const procTarget = channel === 'processed' ? (loudnessMatchAB ? loudnessMatchGain : 1) : 0;
       origGainRef.current?.gain.setTargetAtTime(channel === 'original' ? 1 : 0, now, fade);
-      procGainRef.current?.gain.setTargetAtTime(channel === 'processed' ? 1 : 0, now, fade);
+      procGainRef.current?.gain.setTargetAtTime(procTarget, now, fade);
       workletGainRef.current?.gain.setTargetAtTime(channel === 'worklet' ? 1 : 0, now, fade);
 
       if (workletNodeRef.current) {
@@ -273,7 +310,7 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
         });
       }
     },
-    [selectedModelId]
+    [selectedModelId, loudnessMatchAB, loudnessMatchGain]
   );
 
   useEffect(() => {
@@ -476,6 +513,14 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
         selectedClip.category === 'singing' ? draftSinging : null,
       notes: draftNotes.trim(),
       updatedAt: new Date().toISOString(),
+      evalSettings: {
+        loudnessMatched: loudnessMatchAB,
+        levelerEnabled,
+        sideCutEnabled,
+        attenuationLimit,
+        postFilterBeta,
+        dryBlendPct,
+      },
     });
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 1400);
@@ -892,65 +937,123 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
                 </div>
               </div>
 
-              {/* Gate 1 Spike Parameter Sweep Controls (Provisional defaults — calibrate from 30-clip data) */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-500 font-medium">Side-Cut:</span>
-                    <button
-                      type="button"
-                      onClick={() => setSideCutEnabled((v) => !v)}
-                      title="Causal 256-pt STFT stereo Side-Cut pre-stage. Turn OFF for stereo interviews or wide-room recordings."
-                      className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap ${
-                        sideCutEnabled
-                          ? 'border-blue-200 bg-blue-50 text-blue-700'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      {sideCutEnabled ? 'ON (Stereo Music)' : 'OFF (Plain Mid)'}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1">
-                    <span className="text-slate-500 font-medium mr-0.5">Atten. Sweep:</span>
-                    {[18, 28, 40, 100].map((db) => (
+              {/* Gate 1 Spike Parameter Sweep & Anti-Confounding Controls */}
+              <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-slate-500 font-medium">A/B Match:</span>
                       <button
-                        key={db}
                         type="button"
-                        onClick={() => setAttenuationLimit(db)}
-                        className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
-                          attenuationLimit === db
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                        onClick={() => setLoudnessMatchAB((v) => !v)}
+                        title="Matches [2] Filtered playback RMS to [1] Original so volume differences never confound blind Gate 1 scores."
+                        className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap ${
+                          loudnessMatchAB
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : 'border-amber-200 bg-amber-50 text-amber-700'
                         }`}
                       >
-                        {db} dB
+                        {loudnessMatchAB
+                          ? `Loudness-Matched (${(20 * Math.log10(loudnessMatchGain)).toFixed(1)} dB)`
+                          : 'Unmatched (Raw Level)'}
                       </button>
-                    ))}
-                  </div>
+                    </div>
 
-                  <div className="flex items-center gap-1">
-                    <span className="text-slate-500 font-medium mr-0.5">Post-Filter:</span>
-                    {[0.0, 0.02, 0.05].map((beta) => (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-slate-500 font-medium">Auto-Level:</span>
                       <button
-                        key={beta}
                         type="button"
-                        onClick={() => setPostFilterBeta(beta)}
-                        className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
-                          Math.abs(postFilterBeta - beta) < 1e-6
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                        onClick={() => setLevelerEnabled((v) => !v)}
+                        title="Speech-gated adaptive leveler (+6 dB max). Keep OFF for baseline Gate 1 model scoring; toggle ON to score separately."
+                        className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap ${
+                          levelerEnabled
+                            ? 'border-blue-200 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                         }`}
                       >
-                        {beta.toFixed(2)}
+                        {levelerEnabled ? 'ON (+6 dB max)' : 'OFF (Baseline)'}
                       </button>
-                    ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-slate-500 font-medium">Side-Cut:</span>
+                      <button
+                        type="button"
+                        onClick={() => setSideCutEnabled((v) => !v)}
+                        title="Causal 256-pt STFT stereo Side-Cut pre-stage. Turn OFF for stereo interviews or wide-room recordings."
+                        className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap ${
+                          sideCutEnabled
+                            ? 'border-blue-200 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {sideCutEnabled ? 'ON (Stereo Music)' : 'OFF (Plain Mid)'}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <span className="text-[11px] text-slate-400">
-                  Provisional spike sweep (turn Side-Cut OFF for stereo interviews)
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1">
+                      <span className="text-slate-500 font-medium mr-0.5">Atten. Sweep:</span>
+                      {[18, 28, 40, 100].map((db) => (
+                        <button
+                          key={db}
+                          type="button"
+                          onClick={() => setAttenuationLimit(db)}
+                          className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
+                            attenuationLimit === db
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {db} dB
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <span className="text-slate-500 font-medium mr-0.5">Post-Filter:</span>
+                      {[0.0, 0.02, 0.05].map((beta) => (
+                        <button
+                          key={beta}
+                          type="button"
+                          onClick={() => setPostFilterBeta(beta)}
+                          className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
+                            Math.abs(postFilterBeta - beta) < 1e-6
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {beta.toFixed(2)}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <span className="text-slate-500 font-medium mr-0.5">Dry Blend:</span>
+                      {[0, 10, 20].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => setDryBlendPct(pct)}
+                          className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
+                            dryBlendPct === pct
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {pct}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <span className="text-[11px] text-slate-400">
+                    Gate 1: keep Auto-Level OFF for raw model scores; score ON as a separate variable
+                  </span>
+                </div>
               </div>
 
               {watchdogNotice && (

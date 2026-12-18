@@ -136,14 +136,201 @@ export function clearProcessedAudioCache(modelId?: Gate0ModelId): void {
 export interface ProcessStereoOptions extends NeuralRunOptions {
   cacheKey?: string;
   sideCutEnabled?: boolean;
+  /** Default false in offline Gate 1 harness so baseline model scores are not confounded by gain */
+  levelerEnabled?: boolean;
+  /** Optional 0-25% dry Mid blend for fast per-beat ducking smoothing (default 0) */
+  dryBlendPct?: number;
+}
+
+function softLimit(x: number): number {
+  const ax = Math.abs(x);
+  if (ax <= 0.84) return x;
+  return (x < 0 ? -1 : 1) * (0.84 + 0.14 * Math.tanh((ax - 0.84) / 0.14));
+}
+
+function designBiquad(type: 'hp' | 'lp', fc: number, fs: number) {
+  const w0 = (2 * Math.PI * fc) / fs;
+  const cosW0 = Math.cos(w0);
+  const alpha = Math.sin(w0) / Math.SQRT2;
+  const a0 = 1 + alpha;
+  if (type === 'hp') {
+    return {
+      b0: ((1 + cosW0) / 2) / a0,
+      b1: -(1 + cosW0) / a0,
+      b2: ((1 + cosW0) / 2) / a0,
+      a1: (-2 * cosW0) / a0,
+      a2: (1 - alpha) / a0,
+    };
+  }
+  return {
+    b0: ((1 - cosW0) / 2) / a0,
+    b1: (1 - cosW0) / a0,
+    b2: ((1 - cosW0) / 2) / a0,
+    a1: (-2 * cosW0) / a0,
+    a2: (1 - alpha) / a0,
+  };
+}
+
+function percentileSorted(vals: number[], pct: number): number {
+  if (vals.length === 0) return -24;
+  const sorted = [...vals].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * pct)));
+  return sorted[idx];
+}
+
+/**
+ * Mirrors extension/df3-worklet.js Speech-Gated Adaptive Volume Leveler:
+ * - DF3 preservation-ratio (outRmsDb - inRmsDb > -8.5 dB) + 300-3400 Hz speech-band gate
+ * - 2.5s natural-voice 75th-percentile reference learner + >4.5 dB / 3s shift re-learner
+ * - ±1.5 dB deadband, [-9, +6 dB] conservative cap, 200 ms down / 750 ms up glide
+ * - Frozen during non-speech pauses (gently relaxes after > 4 s), followed by soft-knee limiter.
+ */
+function applySpeechGatedLeveler(
+  preMono: Float32Array,
+  postMono: Float32Array,
+  sampleRate: number
+): Float32Array {
+  const n = postMono.length;
+  const out = new Float32Array(n);
+  const blockLen = 128;
+  const dt = blockLen / sampleRate;
+
+  const hp = designBiquad('hp', 300, sampleRate);
+  const lp = designBiquad('lp', 3400, sampleRate);
+  let hpZ1 = 0;
+  let hpZ2 = 0;
+  let lpZ1 = 0;
+  let lpZ2 = 0;
+
+  const refWindow: number[] = [];
+  const recentWindow: number[] = [];
+  let speechTick = 0;
+  let hangover = 0;
+  let nonSpeech = 0;
+  let shiftQuanta = 0;
+  let relearning = false;
+  let targetSpeechDb: number | null = null;
+  let speechEnvDb = -24;
+  let currentGainDb = 0;
+  let currentLinGain = 1.0;
+
+  for (let pos = 0; pos < n; pos += blockLen) {
+    const end = Math.min(n, pos + blockLen);
+    const len = end - pos;
+
+    let inSq = 0;
+    let outSq = 0;
+    let bandSq = 0;
+    for (let i = pos; i < end; i++) {
+      const xi = preMono[i];
+      const xo = postMono[i];
+      inSq += xi * xi;
+      outSq += xo * xo;
+
+      const hpOut = hp.b0 * xo + hpZ1;
+      hpZ1 = hp.b1 * xo - hp.a1 * hpOut + hpZ2;
+      hpZ2 = hp.b2 * xo - hp.a2 * hpOut;
+
+      const bpOut = lp.b0 * hpOut + lpZ1;
+      lpZ1 = lp.b1 * hpOut - lp.a1 * bpOut + lpZ2;
+      lpZ2 = lp.b2 * hpOut - lp.a2 * bpOut;
+      bandSq += bpOut * bpOut;
+    }
+
+    const inRmsDb = 10 * Math.log10(inSq / len + 1e-12);
+    const outRmsDb = 10 * Math.log10(outSq / len + 1e-12);
+    const bandRatio = outSq > 1e-10 ? Math.min(1, bandSq / (outSq + 1e-12)) : 0;
+    const preservationDb = outRmsDb - inRmsDb;
+
+    const isDirectSpeech = outRmsDb > -44.0 && preservationDb > -8.5 && bandRatio > 0.42;
+
+    if (isDirectSpeech) {
+      hangover = 94;
+      nonSpeech = 0;
+      const envAlpha = 1.0 - Math.exp(-dt / 0.06);
+      speechEnvDb += envAlpha * (Math.max(-44, Math.min(-6, outRmsDb)) - speechEnvDb);
+
+      speechTick++;
+      if (speechTick >= 15) {
+        speechTick = 0;
+        const clamped = Math.max(-36, Math.min(-8, outRmsDb));
+        refWindow.push(clamped);
+        if (refWindow.length > 64) refWindow.shift();
+        recentWindow.push(clamped);
+        if (recentWindow.length > 75) recentWindow.shift();
+
+        const ref75 = Math.max(-32, Math.min(-12, percentileSorted(refWindow, 0.75)));
+        const recent75 = Math.max(-32, Math.min(-12, percentileSorted(recentWindow, 0.75)));
+
+        if (refWindow.length < 55) {
+          if (refWindow.length >= 15) {
+            targetSpeechDb =
+              targetSpeechDb === null ? ref75 : targetSpeechDb + 0.12 * (ref75 - targetSpeechDb);
+          }
+        } else {
+          if (targetSpeechDb === null) targetSpeechDb = ref75;
+          if (recentWindow.length >= 50 && Math.abs(recent75 - targetSpeechDb) > 4.5) {
+            shiftQuanta += 15;
+            if (shiftQuanta >= 1125) relearning = true;
+          } else {
+            shiftQuanta = Math.max(0, shiftQuanta - 30);
+          }
+
+          if (relearning) {
+            const alpha = 1.0 - Math.exp(-0.04 / 1.5);
+            targetSpeechDb += alpha * (recent75 - targetSpeechDb);
+            if (Math.abs(recent75 - targetSpeechDb) < 1.0) {
+              relearning = false;
+              shiftQuanta = 0;
+            }
+          } else {
+            const driftAlpha = 1.0 - Math.exp(-0.04 / 20.0);
+            targetSpeechDb += driftAlpha * (ref75 - targetSpeechDb);
+          }
+        }
+      }
+    } else {
+      if (hangover > 0) hangover--;
+      nonSpeech++;
+    }
+
+    if (targetSpeechDb !== null) {
+      const activeSpeech = isDirectSpeech || hangover > 0;
+      if (activeSpeech) {
+        const errDb = targetSpeechDb - speechEnvDb;
+        let desiredDb = 0;
+        if (errDb > 1.5) desiredDb = errDb - 1.5;
+        else if (errDb < -1.5) desiredDb = errDb + 1.5;
+        desiredDb = Math.max(-9.0, Math.min(6.0, desiredDb));
+        const tau = desiredDb < currentGainDb ? 0.2 : 0.75;
+        const alpha = 1.0 - Math.exp(-dt / tau);
+        currentGainDb += alpha * (desiredDb - currentGainDb);
+      } else if (nonSpeech > 1500) {
+        const relaxAlpha = 1.0 - Math.exp(-dt / 3.0);
+        currentGainDb += relaxAlpha * (0 - currentGainDb);
+      }
+    }
+
+    const targetLin = Math.pow(10, currentGainDb / 20);
+    const step = (targetLin - currentLinGain) / len;
+    for (let i = pos; i < end; i++) {
+      currentLinGain += step;
+      out[i] = softLimit(postMono[i] * currentLinGain);
+    }
+  }
+
+  return out;
 }
 
 /**
  * Causal 256-pt STFT (128-hop, periodic sine window) Stereo Side-Cut pre-stage.
- * Suppresses stereo-wide (L - R) musical accompaniment bins before feeding mono speech
- * into single-channel neural enhancers. Toggleable OFF for stereo interviews / wide rooms.
+ * Matches extension/df3-worklet.js gentler floor (0.22), slope (1.6), and 250-3400 Hz speech-core bias.
  */
-function applyCausalStereoSideCut(leftIn: Float32Array, rightIn: Float32Array): Float32Array {
+function applyCausalStereoSideCut(
+  leftIn: Float32Array,
+  rightIn: Float32Array,
+  sampleRate = 48000
+): Float32Array {
   const nSamples = leftIn.length;
   const N = 256;
   const hop = 128;
@@ -152,6 +339,11 @@ function applyCausalStereoSideCut(leftIn: Float32Array, rightIn: Float32Array): 
   const win = new Float64Array(N);
   for (let i = 0; i < N; i++) {
     win[i] = Math.sin((Math.PI * (i + 0.5)) / N);
+  }
+  const binPenalty = new Float64Array(halfBins);
+  for (let k = 0; k < halfBins; k++) {
+    const freq = (k * sampleRate) / N;
+    binPenalty[k] = freq >= 250 && freq <= 3400 ? 0.85 : 1.15;
   }
 
   const out = new Float32Array(nSamples);
@@ -179,8 +371,8 @@ function applyCausalStereoSideCut(leftIn: Float32Array, rightIn: Float32Array): 
       const mPow = mRe[k] * mRe[k] + mIm[k] * mIm[k];
       const sPow = sRe[k] * sRe[k] + sIm[k] * sIm[k];
       const sideRatio = sPow / (mPow + 1e-10);
-      const targetGain = Math.max(0.12, 1.0 / (1.0 + 2.2 * sideRatio));
-      const alpha = targetGain > prevGain[k] ? 0.55 : 0.28;
+      const targetGain = Math.max(0.22, 1.0 / (1.0 + 1.6 * sideRatio * binPenalty[k]));
+      const alpha = targetGain > prevGain[k] ? 0.55 : 0.25;
       const g = prevGain[k] + alpha * (targetGain - prevGain[k]);
       prevGain[k] = g;
 
@@ -238,14 +430,31 @@ export async function processStereoWithEngine(
 
   if (modelId !== 'causal-mid-side-dsp') {
     const useSideCut = options?.sideCutEnabled !== false;
-    const monoForNeural = useSideCut ? applyCausalStereoSideCut(leftIn, rightIn) : midRaw;
+    const useLeveler = options?.levelerEnabled === true;
+    const dryMix = Math.max(0, Math.min(0.25, (options?.dryBlendPct ?? 0) / 100));
+    const monoForNeural = useSideCut
+      ? applyCausalStereoSideCut(leftIn, rightIn, sampleRate)
+      : midRaw;
     const neuralOut = await runNeuralEnhancement(modelId, monoForNeural, sampleRate, options);
     if (neuralOut) {
-      // Output clean dual-mono enhanced voice so stereo accompaniment never leaks back around the model
+      let finalMono = neuralOut.mono;
+      if (dryMix > 0) {
+        const blended = new Float32Array(nSamples);
+        const wetMix = 1.0 - dryMix;
+        for (let i = 0; i < nSamples; i++) {
+          blended[i] = wetMix * finalMono[i] + dryMix * midRaw[i];
+        }
+        finalMono = blended;
+      }
+      if (useLeveler) {
+        finalMono = applySpeechGatedLeveler(monoForNeural, finalMono, sampleRate);
+      }
+
+      // Output clean dual-mono enhanced voice with transparent soft-knee peak limiting
       const outL = new Float32Array(nSamples);
       const outR = new Float32Array(nSamples);
       for (let i = 0; i < nSamples; i++) {
-        const v = Math.max(-0.98, Math.min(0.98, neuralOut.mono[i]));
+        const v = softLimit(finalMono[i]);
         outL[i] = v;
         outR[i] = v;
       }
@@ -264,7 +473,7 @@ export async function processStereoWithEngine(
         rmsDeltaDb: 20 * Math.log10(outRms / inRms),
         sideAttenuationDb: -60.0, // Pure enhanced Mid (side music fully removed)
         usedNativeOnnx: true,
-        runtimeLabel: `${neuralOut.runtimeLabel} · ${useSideCut ? 'Side-Cut ON' : 'Plain Mid'}`,
+        runtimeLabel: `${neuralOut.runtimeLabel} · ${useSideCut ? 'Side-Cut ON' : 'Plain Mid'}${useLeveler ? ' · Auto-Level' : ''}${dryMix > 0 ? ` · Dry ${Math.round(dryMix * 100)}%` : ''}`,
       };
       if (options?.cacheKey) {
         processedCache.set(options.cacheKey, result);

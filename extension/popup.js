@@ -10,6 +10,9 @@ const attenSlider = document.getElementById('attenSlider');
 const attenVal = document.getElementById('attenVal');
 const betaSlider = document.getElementById('betaSlider');
 const betaVal = document.getElementById('betaVal');
+const dryBlendSlider = document.getElementById('dryBlendSlider');
+const dryBlendVal = document.getElementById('dryBlendVal');
+const levelerToggle = document.getElementById('levelerToggle');
 const sideCutToggle = document.getElementById('sideCutToggle');
 const presetButtons = Array.from(document.querySelectorAll('button.preset'));
 const metricsBox = document.getElementById('metricsBox');
@@ -22,17 +25,31 @@ let latestState = {
   sideCutEnabled: true,
   attenuationLimit: 28,
   postFilterBeta: 0.02,
+  levelerEnabled: true,
+  dryBlendPct: 0,
   runtimeLabel: 'Idle',
   sampleRate: null,
   sampleRateMismatch: false,
   avgFrameMs: 0,
   estimatedDeltaMs: 0,
+  arrivalP50Ms: 0,
+  arrivalP99Ms: 0,
+  arrivalMaxMs: 0,
+  targetBufferFrames: 2,
   underrunCount: 0,
+  levelerPhase: 'off',
+  levelerRefDb: null,
+  levelerGainDb: 0,
   workerStallTripped: false,
   watchdogReason: null,
   drmSilentInput: false,
   lastError: null,
 };
+
+function formatSignedDb(val) {
+  const n = Number(val) || 0;
+  return `${n >= 0 ? '+' : ''}${n.toFixed(1)} dB`;
+}
 
 function renderState(state) {
   latestState = { ...latestState, ...state };
@@ -45,10 +62,14 @@ function renderState(state) {
 
   const atten = typeof s.attenuationLimit === 'number' ? s.attenuationLimit : 28;
   const beta = typeof s.postFilterBeta === 'number' ? s.postFilterBeta : 0.02;
+  const dryBlend = typeof s.dryBlendPct === 'number' ? s.dryBlendPct : 0;
   attenSlider.value = String(atten);
   attenVal.textContent = `${atten} dB`;
   betaSlider.value = String(beta);
   betaVal.textContent = beta.toFixed(3).replace(/0$/, '');
+  dryBlendSlider.value = String(dryBlend);
+  dryBlendVal.textContent = `${dryBlend}%`;
+  levelerToggle.checked = s.levelerEnabled !== false;
   sideCutToggle.checked = s.sideCutEnabled !== false;
 
   presetButtons.forEach((btn) => {
@@ -73,15 +94,36 @@ function renderState(state) {
 
   const delayText =
     s.active && s.estimatedDeltaMs > 0
-      ? `~${s.estimatedDeltaMs.toFixed(1)} ms (est. — clap test)`
+      ? `~${s.estimatedDeltaMs.toFixed(1)} ms (est. — clap &lt;100 ms)`
       : '—';
 
-  const frameText =
-    s.active && s.avgFrameMs > 0
-      ? `${s.avgFrameMs.toFixed(2)} ms · Underruns: ${s.underrunCount || 0}`
+  const gapText =
+    s.active && s.arrivalMaxMs > 0
+      ? `${s.arrivalP50Ms.toFixed(1)} / ${s.arrivalP99Ms.toFixed(1)} / ${s.arrivalMaxMs.toFixed(1)} ms`
       : s.active
-      ? `Waiting · Underruns: ${s.underrunCount || 0}`
+      ? 'Measuring...'
       : '—';
+
+  const bufFrames = s.targetBufferFrames || 2;
+  const bufferText = s.active
+    ? `${bufFrames}f (${bufFrames * 10} ms) · Frame ${s.avgFrameMs > 0 ? s.avgFrameMs.toFixed(1) + ' ms' : '—'} · Underruns: ${s.underrunCount || 0}`
+    : '—';
+
+  let levelerText = '—';
+  if (s.active) {
+    if (s.levelerEnabled === false || s.levelerPhase === 'off') {
+      levelerText = 'OFF (0.0 dB)';
+    } else if (s.levelerPhase === 'learning') {
+      levelerText =
+        typeof s.levelerRefDb === 'number'
+          ? `Learning... (~${s.levelerRefDb.toFixed(0)} dBFS · ${formatSignedDb(s.levelerGainDb)})`
+          : 'Learning voice (~2.5s)...';
+    } else if (s.levelerPhase === 'relearning') {
+      levelerText = `Re-learning... (${typeof s.levelerRefDb === 'number' ? s.levelerRefDb.toFixed(0) : '—'} dBFS · ${formatSignedDb(s.levelerGainDb)})`;
+    } else {
+      levelerText = `Active (Ref ${typeof s.levelerRefDb === 'number' ? s.levelerRefDb.toFixed(0) : '—'} dBFS · ${formatSignedDb(s.levelerGainDb)})`;
+    }
+  }
 
   const watchdogText = s.workerStallTripped
     ? `<span class="warn">Tripped (${s.watchdogReason || 'stall'})</span>`
@@ -99,8 +141,10 @@ function renderState(state) {
     `State: ${s.active ? (s.bypass ? 'Bypassed (Raw Stereo)' : 'Filtering Active') : 'Idle'}<br />` +
     `Runtime: ${s.active ? s.runtimeLabel : '—'}<br />` +
     `Sample Rate: ${srText}<br />` +
-    `Est. Pipeline Delay: ${delayText}<br />` +
-    `Worker Frame / Underruns: ${frameText}<br />` +
+    `Est. Delay: ${delayText}<br />` +
+    `Arrival p50/p99/max: ${gapText}<br />` +
+    `Buffer / Underruns: ${bufferText}<br />` +
+    `Leveler: ${levelerText}<br />` +
     `Stall Watchdog: ${watchdogText}<br />` +
     `Input Signal: ${inputText}`;
 
@@ -150,6 +194,19 @@ betaSlider.addEventListener('input', () => {
   const val = Number(betaSlider.value);
   betaVal.textContent = val.toFixed(3).replace(/0$/, '');
   void chrome.runtime.sendMessage({ type: 'SET_CONFIG', postFilterBeta: val });
+});
+
+dryBlendSlider.addEventListener('input', () => {
+  const val = Number(dryBlendSlider.value);
+  dryBlendVal.textContent = `${val}%`;
+  void chrome.runtime.sendMessage({ type: 'SET_CONFIG', dryBlendPct: val });
+});
+
+levelerToggle.addEventListener('change', () => {
+  void chrome.runtime.sendMessage({
+    type: 'SET_CONFIG',
+    levelerEnabled: levelerToggle.checked,
+  });
 });
 
 sideCutToggle.addEventListener('change', () => {
