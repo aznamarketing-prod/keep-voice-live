@@ -1,0 +1,71 @@
+name: Build MV3 Extension Artifact
+
+on:
+  push:
+    branches: ["main", "feat/**", "fix/**", "spike/**", "chore/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enforce public repo media hygiene
+        run: |
+          if git ls-files | grep -iE '\.(wav|mp3|mp4|m4a|flac|ogg)$'; then
+            echo "ERROR: Private/media audio or video files must never be committed to this public repository."
+            exit 1
+          fi
+          echo "Public repo media hygiene check passed."
+
+      - name: Install dependencies, typecheck, and build Gate 1 harness
+        run: |
+          npm install --no-audit --no-fund
+          npm run lint
+          npm run build
+
+      - name: Validate MV3 manifest minimal permissions
+        run: |
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            if (m.manifest_version !== 3) throw new Error("Must be MV3");
+            const allowed = new Set(["activeTab", "tabCapture", "offscreen", "storage"]);
+            for (const p of m.permissions || []) {
+              if (!allowed.has(p)) throw new Error("Forbidden permission: " + p);
+            }
+            if (m.host_permissions && m.host_permissions.length > 0) {
+              throw new Error("host_permissions must not be present");
+            }
+            const bg = fs.readFileSync("extension/background.js", "utf8");
+            if (bg.includes("AUDIO_PLAYBACK")) {
+              throw new Error("AUDIO_PLAYBACK offscreen reason is forbidden");
+            }
+            console.log("MV3 manifest & USER_MEDIA checks passed.");
+          '
+
+      - name: Package unpacked MV3 extension ZIP
+        run: |
+          mkdir -p dist-extension
+          cp -r extension/* dist-extension/
+          cp LICENSE dist-extension/LICENSE
+          cd dist-extension && zip -r ../keep-voice-live-mv3-spike.zip .
+
+      - name: Upload downloadable unpacked extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-voice-live-mv3-spike
+          path: keep-voice-live-mv3-spike.zip
+          retention-days: 30
