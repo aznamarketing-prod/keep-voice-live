@@ -1,0 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-extension/
+.output/
+.aistudio/
+bun.lock
+*.zip
+.DS_Store
+
+# Public repo media hygiene — NEVER commit private/copyrighted audio, video, or datasets
+*.wav
+*.mp3
+*.mp4
+*.m4a
+*.flac
+*.ogg
+test-clips/
+private-clips/
+datasets/
+public/assets/aistudio/

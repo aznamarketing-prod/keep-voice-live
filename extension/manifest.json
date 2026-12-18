@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Keep Voice Live (MV3 Spike)",
+  "version": "0.1.0",
+  "description": "100% local, zero-cloud speech enhancement over background music and ambient noise.",
+  "permissions": [
+    "activeTab",
+    "tabCapture",
+    "offscreen",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Keep Voice Live"
+  }
+}
