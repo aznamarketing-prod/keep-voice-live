@@ -1,6 +1,9 @@
 // Keep Voice Live — Dedicated Single-Thread DeepFilterNet3 Web Worker
 // Runs compiled libDF WASM SIMD off the Web Audio render thread via MessageChannel
 // using pooled transferable Float32Array buffers (zero SharedArrayBuffer, zero per-frame ArrayBuffer churn).
+// Also computes zero-allocation pre/post-DF3 RMS and speech-band (300-3400 Hz) energy ratio
+// for the Worklet's DF3 preservation-ratio speech gate (since @lofcz/deepfilternet-web@0.1.0
+// df_bg.wasm does not export libDF's internal lsnr scalar).
 // Derived libDF wasm-bindgen glue from @lofcz/deepfilternet-web (MIT OR Apache-2.0) + Keep Voice Live (GPL-3.0-or-later).
 "use strict";
 
@@ -127,6 +130,78 @@
     return wasm;
   }
 
+  // Persistent 2-pole Butterworth biquad coefficients for 48 kHz speech band (300 - 3400 Hz)
+  // Computed once at startup (zero allocation per frame)
+  function designBiquad(type, fc, fs) {
+    const w0 = (2 * Math.PI * fc) / fs;
+    const cosW0 = Math.cos(w0);
+    const alpha = Math.sin(w0) / Math.SQRT2;
+    const a0 = 1 + alpha;
+    if (type === "hp") {
+      return {
+        b0: ((1 + cosW0) / 2) / a0,
+        b1: -(1 + cosW0) / a0,
+        b2: ((1 + cosW0) / 2) / a0,
+        a1: (-2 * cosW0) / a0,
+        a2: (1 - alpha) / a0,
+      };
+    }
+    return {
+      b0: ((1 - cosW0) / 2) / a0,
+      b1: (1 - cosW0) / a0,
+      b2: ((1 - cosW0) / 2) / a0,
+      a1: (-2 * cosW0) / a0,
+      a2: (1 - alpha) / a0,
+    };
+  }
+
+  const HP_300 = designBiquad("hp", 300, 48000);
+  const LP_3400 = designBiquad("lp", 3400, 48000);
+  let hpZ1 = 0;
+  let hpZ2 = 0;
+  let lpZ1 = 0;
+  let lpZ2 = 0;
+
+  function resetBandpassState() {
+    hpZ1 = 0;
+    hpZ2 = 0;
+    lpZ1 = 0;
+    lpZ2 = 0;
+  }
+
+  function computeRmsDb(buf) {
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const s = buf[i];
+      sumSq += s * s;
+    }
+    return 10 * Math.log10(sumSq / Math.max(1, buf.length) + 1e-12);
+  }
+
+  function computeOutputAndSpeechBandMetrics(buf) {
+    let fullSq = 0;
+    let bandSq = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const x = buf[i];
+      fullSq += x * x;
+
+      // Direct Form II Transposed 300 Hz HP -> 3400 Hz LP
+      const hpOut = HP_300.b0 * x + hpZ1;
+      hpZ1 = HP_300.b1 * x - HP_300.a1 * hpOut + hpZ2;
+      hpZ2 = HP_300.b2 * x - HP_300.a2 * hpOut;
+
+      const bpOut = LP_3400.b0 * hpOut + lpZ1;
+      lpZ1 = LP_3400.b1 * hpOut - LP_3400.a1 * bpOut + lpZ2;
+      lpZ2 = LP_3400.b2 * hpOut - LP_3400.a2 * bpOut;
+
+      bandSq += bpOut * bpOut;
+    }
+    const len = Math.max(1, buf.length);
+    const outRmsDb = 10 * Math.log10(fullSq / len + 1e-12);
+    const speechBandRatio = fullSq > 1e-10 ? Math.min(1, bandSq / (fullSq + 1e-12)) : 0;
+    return { outRmsDb, speechBandRatio };
+  }
+
   let dfHandle = 0;
   let frameLength = 480;
   let workletPort = null;
@@ -140,6 +215,7 @@
       }
     }
     dfHandle = 0;
+    resetBandpassState();
   }
 
   function handleWorkletMessage(event) {
@@ -148,9 +224,17 @@
 
     const frame = new Float32Array(data.buffer);
     if (!dfHandle || frame.length !== frameLength) {
-      // Return pooled buffer immediately even if not ready
       workletPort.postMessage(
-        { type: "frame-out", buffer: frame.buffer, seq: data.seq, computeMs: 0, ok: false },
+        {
+          type: "frame-out",
+          buffer: frame.buffer,
+          seq: data.seq,
+          computeMs: 0,
+          inRmsDb: -120,
+          outRmsDb: -120,
+          speechBandRatio: 0,
+          ok: false,
+        },
         [frame.buffer]
       );
       return;
@@ -158,15 +242,27 @@
 
     const t0 = performance.now();
     try {
+      const inRmsDb = computeRmsDb(frame);
       const ptr0 = passArrayF32ToWasm0(frame, wasm.__wbindgen_malloc_command_export);
       // Copy output directly into the pooled incoming Float32Array (zero heap allocation)
       activeOutputTarget = frame;
       wasm.df_process_frame(dfHandle, ptr0, WASM_VECTOR_LEN);
       activeOutputTarget = null;
+
+      const { outRmsDb, speechBandRatio } = computeOutputAndSpeechBandMetrics(frame);
       const computeMs = performance.now() - t0;
 
       workletPort.postMessage(
-        { type: "frame-out", buffer: frame.buffer, seq: data.seq, computeMs, ok: true },
+        {
+          type: "frame-out",
+          buffer: frame.buffer,
+          seq: data.seq,
+          computeMs,
+          inRmsDb,
+          outRmsDb,
+          speechBandRatio,
+          ok: true,
+        },
         [frame.buffer]
       );
     } catch (err) {

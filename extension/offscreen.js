@@ -15,6 +15,8 @@ let currentModel = 'deepfilternet3';
 let currentSideCut = true;
 let currentAttenuationLimit = 28;
 let currentPostFilterBeta = 0.02;
+let currentLevelerEnabled = true;
+let currentDryBlendPct = 0;
 
 async function loadDf3WasmModule() {
   if (compiledDf3Module) return compiledDf3Module;
@@ -122,6 +124,8 @@ async function attachProcessor() {
           frameLength,
           bypass: currentBypass,
           sideCutEnabled: currentSideCut,
+          levelerEnabled: currentLevelerEnabled,
+          dryBlendPct: currentDryBlendPct,
         },
       });
       workletNode.port.postMessage({ type: 'attach-worker-port', port: channel.port1 }, [channel.port1]);
@@ -157,7 +161,14 @@ async function attachProcessor() {
         type: 'OFFSCREEN_TELEMETRY',
         avgFrameMs: data.avgFrameMs,
         estimatedDeltaMs: data.estimatedDeltaMs,
+        arrivalP50Ms: data.arrivalP50Ms ?? 0,
+        arrivalP99Ms: data.arrivalP99Ms ?? 0,
+        arrivalMaxMs: data.arrivalMaxMs ?? 0,
+        targetBufferFrames: data.targetBufferFrames ?? 2,
         underrunCount: data.underrunCount || 0,
+        levelerPhase: data.levelerPhase || (currentLevelerEnabled ? 'learning' : 'off'),
+        levelerRefDb: data.levelerRefDb ?? null,
+        levelerGainDb: data.levelerGainDb ?? 0,
         drmSilentInput: Boolean(data.drmSilentInput),
         sampleRate: sr,
         sampleRateMismatch: srMismatch,
@@ -217,6 +228,9 @@ async function startCapture(opts) {
     typeof opts.attenuationLimit === 'number' ? opts.attenuationLimit : 28;
   currentPostFilterBeta =
     typeof opts.postFilterBeta === 'number' ? opts.postFilterBeta : 0.02;
+  currentLevelerEnabled = opts.levelerEnabled !== false;
+  currentDryBlendPct =
+    typeof opts.dryBlendPct === 'number' ? Math.max(0, Math.min(25, opts.dryBlendPct)) : 0;
 
   // Explicitly disable WebRTC speech-telephony processing flags on tab capture
   mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -265,6 +279,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.sideCutEnabled === 'boolean') {
           currentSideCut = msg.sideCutEnabled;
           workletNode?.port.postMessage({ sideCutEnabled: currentSideCut });
+        }
+        if (typeof msg.levelerEnabled === 'boolean') {
+          currentLevelerEnabled = msg.levelerEnabled;
+          workletNode?.port.postMessage({ levelerEnabled: currentLevelerEnabled });
+        }
+        if (typeof msg.dryBlendPct === 'number') {
+          currentDryBlendPct = Math.max(0, Math.min(25, msg.dryBlendPct));
+          workletNode?.port.postMessage({ dryBlendPct: currentDryBlendPct });
         }
         if (typeof msg.attenuationLimit === 'number') {
           currentAttenuationLimit = msg.attenuationLimit;

@@ -158,7 +158,21 @@
       </div>
       <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.02" />
 
+      <div class="ctrl-head">
+        <span>Dry Mid Blend (Fast-Dip Smoothing)</span>
+        <span class="mono" id="dryBlendVal">0%</span>
+      </div>
+      <input id="dryBlendSlider" type="range" min="0" max="25" step="5" value="0" />
+
       <label class="toggle-row">
+        <input id="levelerToggle" type="checkbox" checked />
+        <div>
+          <strong>Speech Auto-Leveler (+6 dB max)</strong>
+          <div class="hint">Learns video's natural voice in ~2.5s, glides slowly on speech, auto re-learns on video shift.</div>
+        </div>
+      </label>
+
+      <label class="toggle-row" style="margin-top: 6px;">
         <input id="sideCutToggle" type="checkbox" checked />
         <div>
           <strong>Stereo Side-Cut Pre-Filter</strong>
@@ -180,8 +194,10 @@
       State: Idle<br />
       Runtime: —<br />
       Sample Rate: —<br />
-      Est. Pipeline Delay: —<br />
-      Worker Frame / Underruns: —<br />
+      Est. Delay: —<br />
+      Arrival p50/p99/max: —<br />
+      Buffer / Underruns: —<br />
+      Leveler: —<br />
       Stall Watchdog: Ready<br />
       Input Signal: —
     </div>

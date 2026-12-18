@@ -63,6 +63,14 @@ export interface ClipEvaluation {
   singingHandling: SingingHandling | null; // Used for 'singing'
   notes: string;
   updatedAt: string;
+  evalSettings?: {
+    loudnessMatched: boolean;
+    levelerEnabled: boolean;
+    sideCutEnabled: boolean;
+    attenuationLimit: number;
+    postFilterBeta: number;
+    dryBlendPct: number;
+  };
 }
 
 export interface ProcessedAudioResult {
