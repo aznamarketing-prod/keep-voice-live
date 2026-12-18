@@ -80,6 +80,11 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
   const [dropError, setDropError] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
+  // Spike sweep controls (provisional defaults; tune defaults from 30-clip Gate 1 data)
+  const [sideCutEnabled, setSideCutEnabled] = useState(true);
+  const [attenuationLimit, setAttenuationLimit] = useState<number>(28);
+  const [postFilterBeta, setPostFilterBeta] = useState<number>(0.02);
+
   // Draft rubric fields for active clip + model + listener
   const [draftBgReduced, setDraftBgReduced] = useState<boolean | null>(null);
   const [draftSpeech, setDraftSpeech] = useState<SpeechIntegrity | null>(null);
@@ -169,7 +174,7 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
         if (cancelled) return;
         setOrigBuffers(bufs);
 
-        const cacheKey = `${selectedClip.id}::${selectedModelId}::${activeWeightMode}::${activeWeightFile}`;
+        const cacheKey = `${selectedClip.id}::${selectedModelId}::${activeWeightMode}::${activeWeightFile}::sc${sideCutEnabled ? 1 : 0}::att${attenuationLimit}::pf${postFilterBeta.toFixed(2)}`;
         const res = await processStereoWithEngine(
           selectedModelId,
           bufs.left,
@@ -178,6 +183,9 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
           {
             cacheKey,
             signal: controller.signal,
+            sideCutEnabled,
+            attenuationLimit,
+            postFilterBeta,
             onProgress: (fraction, statusText) => {
               if (!cancelled) {
                 const label = blindMode
@@ -209,7 +217,17 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [selectedClip, selectedModelId, activeWeightMode, activeWeightFile, blindMode, activeListener]);
+  }, [
+    selectedClip,
+    selectedModelId,
+    activeWeightMode,
+    activeWeightFile,
+    blindMode,
+    activeListener,
+    sideCutEnabled,
+    attenuationLimit,
+    postFilterBeta,
+  ]);
 
   const stopSources = useCallback(() => {
     [origSrcRef, procSrcRef, workletSrcRef].forEach((ref) => {
@@ -874,9 +892,70 @@ export const BlindHarnessView: React.FC<BlindHarnessViewProps> = ({
                 </div>
               </div>
 
+              {/* Gate 1 Spike Parameter Sweep Controls (Provisional defaults — calibrate from 30-clip data) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500 font-medium">Side-Cut:</span>
+                    <button
+                      type="button"
+                      onClick={() => setSideCutEnabled((v) => !v)}
+                      title="Causal 256-pt STFT stereo Side-Cut pre-stage. Turn OFF for stereo interviews or wide-room recordings."
+                      className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap ${
+                        sideCutEnabled
+                          ? 'border-blue-200 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {sideCutEnabled ? 'ON (Stereo Music)' : 'OFF (Plain Mid)'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <span className="text-slate-500 font-medium mr-0.5">Atten. Sweep:</span>
+                    {[18, 28, 40, 100].map((db) => (
+                      <button
+                        key={db}
+                        type="button"
+                        onClick={() => setAttenuationLimit(db)}
+                        className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
+                          attenuationLimit === db
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {db} dB
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <span className="text-slate-500 font-medium mr-0.5">Post-Filter:</span>
+                    {[0.0, 0.02, 0.05].map((beta) => (
+                      <button
+                        key={beta}
+                        type="button"
+                        onClick={() => setPostFilterBeta(beta)}
+                        className={`px-2 py-1 rounded font-mono tabular-nums transition-colors whitespace-nowrap ${
+                          Math.abs(postFilterBeta - beta) < 1e-6
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {beta.toFixed(2)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <span className="text-[11px] text-slate-400">
+                  Provisional spike sweep (turn Side-Cut OFF for stereo interviews)
+                </span>
+              </div>
+
               {watchdogNotice && (
                 <div className="px-3 py-2 rounded-md border border-amber-200 bg-amber-50 text-xs text-amber-800">
-                  Silence Watchdog Alert: {watchdogNotice}
+                  Watchdog Alert: {watchdogNotice}
                 </div>
               )}
 

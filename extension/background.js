@@ -1,7 +1,91 @@
 // Keep Voice Live — MV3 Background Service Worker (GPL-3.0-or-later)
-// Minimal permissions: activeTab, tabCapture, offscreen (USER_MEDIA only), storage.
+// Minimal permissions: activeTab, tabCapture, offscreen (reasons: ['USER_MEDIA'] ONLY), storage.
+// Settings persist in chrome.storage.local ONLY on user action.
+// Ephemeral runtime & telemetry state lives in chrome.storage.session and streams to the popup
+// over a runtime.Port only while the popup is open (zero background storage.local churn).
 
 const OFFSCREEN_PATH = 'offscreen.html';
+
+const DEFAULT_SETTINGS = {
+  model: 'deepfilternet3',
+  sideCutEnabled: true,
+  attenuationLimit: 28, // Provisional starting point pending Gate 1 18/28/40/100 dB sweep
+  postFilterBeta: 0.02,
+};
+
+const DEFAULT_SESSION = {
+  active: false,
+  bypass: false,
+  tabId: null,
+  runtimeLabel: 'Idle',
+  sampleRate: null,
+  sampleRateMismatch: false,
+  avgFrameMs: 0,
+  estimatedDeltaMs: 0,
+  underrunCount: 0,
+  workerStallTripped: false,
+  watchdogReason: null,
+  drmSilentInput: false,
+  lastError: null,
+};
+
+const telemetryPorts = new Set();
+
+function broadcastSnapshot(snapshot) {
+  for (const port of telemetryPorts) {
+    try {
+      port.postMessage({ type: 'state', state: snapshot });
+    } catch {
+      telemetryPorts.delete(port);
+    }
+  }
+}
+
+async function getSettings() {
+  return chrome.storage.local.get(DEFAULT_SETTINGS);
+}
+
+async function saveSettings(patch) {
+  const cur = await getSettings();
+  const next = { ...cur, ...patch };
+  await chrome.storage.local.set(next);
+  return next;
+}
+
+async function getSession() {
+  return chrome.storage.session.get(DEFAULT_SESSION);
+}
+
+async function updateSession(patch) {
+  const cur = await getSession();
+  const next = { ...cur, ...patch };
+  await chrome.storage.session.set(next);
+  if (telemetryPorts.size > 0) {
+    const settings = await getSettings();
+    broadcastSnapshot({ ...settings, ...next });
+  }
+  return next;
+}
+
+async function getFullSnapshot() {
+  const [settings, session] = await Promise.all([getSettings(), getSession()]);
+  return { ...settings, ...session };
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'telemetry') return;
+  telemetryPorts.add(port);
+  port.onDisconnect.addListener(() => {
+    telemetryPorts.delete(port);
+  });
+  void getFullSnapshot().then((snapshot) => {
+    try {
+      port.postMessage({ type: 'state', state: snapshot });
+    } catch {
+      telemetryPorts.delete(port);
+    }
+  });
+});
 
 async function ensureOffscreenDocument() {
   const contexts = await chrome.runtime.getContexts({
@@ -13,7 +97,8 @@ async function ensureOffscreenDocument() {
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_PATH,
     reasons: ['USER_MEDIA'],
-    justification: 'Capture active tab audio stream via tabCapture and process locally in a single-thread AudioWorklet.',
+    justification:
+      'Capture active tab audio stream via tabCapture and process locally in a single-thread AudioWorklet + dedicated Worker.',
   });
 }
 
@@ -27,50 +112,45 @@ async function closeOffscreenDocument() {
   }
 }
 
-async function setState(patch) {
-  const cur = await chrome.storage.local.get({
-    active: false,
-    bypass: false,
-    model: 'deepfilternet3',
-    runtimeLabel: 'Idle',
-    tabId: null,
-    avgBlockMs: 0,
-    deltaMs: 0,
-    watchdogTripped: false,
-    lastError: null,
-  });
-  const next = { ...cur, ...patch };
-  await chrome.storage.local.set(next);
-  return next;
-}
-
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {
       if (msg.type === 'TOGGLE_ON') {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!tab || typeof tab.id !== 'number') {
-          await setState({ lastError: 'No active tab found.' });
+          await updateSession({ lastError: 'No active tab found.' });
           sendResponse({ ok: false });
           return;
         }
         const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
         await ensureOffscreenDocument();
-        const stored = await chrome.storage.local.get({ bypass: false, model: 'deepfilternet3' });
+        const settings = await getSettings();
 
-        await setState({
+        await updateSession({
           active: true,
+          bypass: false,
           tabId: tab.id,
-          runtimeLabel: stored.model === 'causal-mid-side-dsp' ? 'Causal Stereo M/S DSP (0.00 MB)' : 'Initializing DeepFilterNet3 WASM...',
-          watchdogTripped: false,
+          runtimeLabel:
+            settings.model === 'causal-mid-side-dsp'
+              ? 'Causal Stereo M/S DSP (0.00 MB)'
+              : 'Starting DeepFilterNet3 Worker WASM...',
+          avgFrameMs: 0,
+          estimatedDeltaMs: 0,
+          underrunCount: 0,
+          workerStallTripped: false,
+          watchdogReason: null,
+          drmSilentInput: false,
           lastError: null,
         });
 
         await chrome.runtime.sendMessage({
           type: 'OFFSCREEN_START',
           streamId,
-          bypass: stored.bypass,
-          model: stored.model,
+          bypass: false,
+          model: settings.model,
+          sideCutEnabled: settings.sideCutEnabled,
+          attenuationLimit: settings.attenuationLimit,
+          postFilterBeta: settings.postFilterBeta,
         });
 
         sendResponse({ ok: true });
@@ -81,19 +161,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           // Offscreen may already be closed
         }
         await closeOffscreenDocument();
-        await setState({
-          active: false,
-          tabId: null,
-          bypass: false,
-          runtimeLabel: 'Idle',
-          avgBlockMs: 0,
-          deltaMs: 0,
-          watchdogTripped: false,
-          lastError: null,
-        });
+        await updateSession({ ...DEFAULT_SESSION });
         sendResponse({ ok: true });
       } else if (msg.type === 'SET_BYPASS') {
-        await setState({ bypass: Boolean(msg.bypass), watchdogTripped: false });
+        await updateSession({
+          bypass: Boolean(msg.bypass),
+          workerStallTripped: false,
+          watchdogReason: null,
+        });
         try {
           await chrome.runtime.sendMessage({
             type: 'OFFSCREEN_BYPASS',
@@ -104,7 +179,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         sendResponse({ ok: true });
       } else if (msg.type === 'SET_MODEL') {
-        await setState({ model: msg.model });
+        await saveSettings({ model: msg.model });
+        if (telemetryPorts.size > 0) {
+          broadcastSnapshot(await getFullSnapshot());
+        }
         try {
           await chrome.runtime.sendMessage({
             type: 'OFFSCREEN_MODEL',
@@ -114,28 +192,53 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           // Not active yet
         }
         sendResponse({ ok: true });
+      } else if (msg.type === 'SET_CONFIG') {
+        const patch = {};
+        if (typeof msg.sideCutEnabled === 'boolean') patch.sideCutEnabled = msg.sideCutEnabled;
+        if (typeof msg.attenuationLimit === 'number') patch.attenuationLimit = msg.attenuationLimit;
+        if (typeof msg.postFilterBeta === 'number') patch.postFilterBeta = msg.postFilterBeta;
+        await saveSettings(patch);
+        if (telemetryPorts.size > 0) {
+          broadcastSnapshot(await getFullSnapshot());
+        }
+        try {
+          await chrome.runtime.sendMessage({
+            type: 'OFFSCREEN_CONFIG',
+            ...patch,
+          });
+        } catch {
+          // Not active yet
+        }
+        sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_STATUS') {
-        await setState({
+        await updateSession({
           runtimeLabel: msg.runtimeLabel || 'Active',
+          sampleRate: msg.sampleRate ?? null,
+          sampleRateMismatch: Boolean(msg.sampleRateMismatch),
           lastError: msg.lastError ?? null,
         });
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
-        await setState({
-          avgBlockMs: msg.avgBlockMs,
-          deltaMs: msg.deltaMs,
+        await updateSession({
+          avgFrameMs: msg.avgFrameMs,
+          estimatedDeltaMs: msg.estimatedDeltaMs,
+          underrunCount: msg.underrunCount || 0,
+          drmSilentInput: Boolean(msg.drmSilentInput),
+          sampleRate: msg.sampleRate ?? null,
+          sampleRateMismatch: Boolean(msg.sampleRateMismatch),
           ...(msg.runtimeLabel ? { runtimeLabel: msg.runtimeLabel } : {}),
         });
         sendResponse({ ok: true });
       } else if (msg.type === 'WATCHDOG_TRIPPED') {
-        await setState({
+        await updateSession({
           bypass: true,
-          watchdogTripped: true,
+          workerStallTripped: true,
+          watchdogReason: msg.reason || 'Worker processing stall detected',
         });
         sendResponse({ ok: true });
       }
     } catch (err) {
-      await setState({
+      await updateSession({
         active: false,
         lastError: err instanceof Error ? err.message : 'Extension capture error',
       });

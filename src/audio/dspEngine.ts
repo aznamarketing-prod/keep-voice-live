@@ -135,6 +135,73 @@ export function clearProcessedAudioCache(modelId?: Gate0ModelId): void {
 
 export interface ProcessStereoOptions extends NeuralRunOptions {
   cacheKey?: string;
+  sideCutEnabled?: boolean;
+}
+
+/**
+ * Causal 256-pt STFT (128-hop, periodic sine window) Stereo Side-Cut pre-stage.
+ * Suppresses stereo-wide (L - R) musical accompaniment bins before feeding mono speech
+ * into single-channel neural enhancers. Toggleable OFF for stereo interviews / wide rooms.
+ */
+function applyCausalStereoSideCut(leftIn: Float32Array, rightIn: Float32Array): Float32Array {
+  const nSamples = leftIn.length;
+  const N = 256;
+  const hop = 128;
+  const halfBins = N / 2 + 1;
+
+  const win = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    win[i] = Math.sin((Math.PI * (i + 0.5)) / N);
+  }
+
+  const out = new Float32Array(nSamples);
+  const mRe = new Float64Array(N);
+  const mIm = new Float64Array(N);
+  const sRe = new Float64Array(N);
+  const sIm = new Float64Array(N);
+  const prevGain = new Float64Array(halfBins).fill(1.0);
+
+  for (let pos = 0; pos + N <= nSamples; pos += hop) {
+    for (let i = 0; i < N; i++) {
+      const w = win[i];
+      const l = leftIn[pos + i];
+      const r = rightIn[pos + i];
+      mRe[i] = 0.5 * (l + r) * w;
+      mIm[i] = 0;
+      sRe[i] = 0.5 * (l - r) * w;
+      sIm[i] = 0;
+    }
+
+    fft(mRe, mIm, false);
+    fft(sRe, sIm, false);
+
+    for (let k = 0; k < halfBins; k++) {
+      const mPow = mRe[k] * mRe[k] + mIm[k] * mIm[k];
+      const sPow = sRe[k] * sRe[k] + sIm[k] * sIm[k];
+      const sideRatio = sPow / (mPow + 1e-10);
+      const targetGain = Math.max(0.12, 1.0 / (1.0 + 2.2 * sideRatio));
+      const alpha = targetGain > prevGain[k] ? 0.55 : 0.28;
+      const g = prevGain[k] + alpha * (targetGain - prevGain[k]);
+      prevGain[k] = g;
+
+      mRe[k] *= g;
+      mIm[k] *= g;
+      if (k > 0 && k < N / 2) {
+        const mirror = N - k;
+        mRe[mirror] *= g;
+        mIm[mirror] *= g;
+      }
+    }
+
+    fft(mRe, mIm, true);
+
+    // Periodic sine analysis + synthesis with 50% overlap satisfies sum(w^2) === 1.0 identically
+    for (let i = 0; i < N; i++) {
+      out[pos + i] += mRe[i] * win[i];
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -170,7 +237,9 @@ export async function processStereoWithEngine(
   }
 
   if (modelId !== 'causal-mid-side-dsp') {
-    const neuralOut = await runNeuralEnhancement(modelId, midRaw, sampleRate, options);
+    const useSideCut = options?.sideCutEnabled !== false;
+    const monoForNeural = useSideCut ? applyCausalStereoSideCut(leftIn, rightIn) : midRaw;
+    const neuralOut = await runNeuralEnhancement(modelId, monoForNeural, sampleRate, options);
     if (neuralOut) {
       // Output clean dual-mono enhanced voice so stereo accompaniment never leaks back around the model
       const outL = new Float32Array(nSamples);
@@ -191,11 +260,11 @@ export async function processStereoWithEngine(
         processingTimeMs: elapsed,
         frameBudgetMs: neuralOut.frameBudgetMs,
         avgBlockMs: neuralOut.avgBlockMs,
-        algorithmicLatencyMs: neuralOut.algorithmicLatencyMs,
+        algorithmicLatencyMs: neuralOut.algorithmicLatencyMs + (useSideCut ? (128 / sampleRate) * 1000 : 0),
         rmsDeltaDb: 20 * Math.log10(outRms / inRms),
         sideAttenuationDb: -60.0, // Pure enhanced Mid (side music fully removed)
         usedNativeOnnx: true,
-        runtimeLabel: neuralOut.runtimeLabel,
+        runtimeLabel: `${neuralOut.runtimeLabel} · ${useSideCut ? 'Side-Cut ON' : 'Plain Mid'}`,
       };
       if (options?.cacheKey) {
         processedCache.set(options.cacheKey, result);

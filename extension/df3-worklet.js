@@ -1,212 +1,259 @@
-// Keep Voice Live — Real DeepFilterNet3 Single-Thread AudioWorkletProcessor
-// Derived from @lofcz/deepfilternet-web (MIT OR Apache-2.0) + Keep Voice Live stereo Mid mix,
-// true stereo A/B bypass, 200 ms silence watchdog, and latency telemetry (GPL-3.0-or-later).
+// Keep Voice Live — Lightweight AudioWorkletProcessor (Worker-Offloaded DeepFilterNet3)
+// GPL-3.0-or-later · Zero SharedArrayBuffer · Pooled transferable 480-sample buffers (zero GC churn)
+// Includes toggleable causal 256-pt STFT Stereo Side-Cut pre-stage, stall-based watchdog,
+// and separate DRM / input-silence indicator.
 "use strict";
+
 (() => {
-  var DFState = class {
-    __destroy_into_raw() {
-      const ptr = this.__wbg_ptr;
-      this.__wbg_ptr = 0;
-      DFStateFinalization.unregister(this);
-      return ptr;
+  const STFT_N = 256;
+  const STFT_HOP = 128; // Matches Web Audio 128-sample render quantum exactly
+  const STFT_BINS = STFT_N / 2 + 1;
+  const POOL_SIZE = 6;
+
+  // Periodic sine window: with hop = N/2, sin^2(x) + sin^2(x + pi/2) === 1.0 identically (perfect COLA)
+  const SINE_WIN = new Float32Array(STFT_N);
+  for (let i = 0; i < STFT_N; i++) {
+    SINE_WIN[i] = Math.sin((Math.PI * (i + 0.5)) / STFT_N);
+  }
+
+  // Precomputed bit-reversal & twiddle tables for fast zero-allocation 256-pt radix-2 FFT
+  const BIT_REV = new Uint16Array(STFT_N);
+  for (let i = 1, j = 0; i < STFT_N; i++) {
+    let bit = STFT_N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    BIT_REV[i] = j;
+  }
+
+  function fft256(re, im, inverse) {
+    for (let i = 0; i < STFT_N; i++) {
+      const j = BIT_REV[i];
+      if (i < j) {
+        const tr = re[i];
+        re[i] = re[j];
+        re[j] = tr;
+        const ti = im[i];
+        im[i] = im[j];
+        im[j] = ti;
+      }
     }
-    free() {
-      const ptr = this.__destroy_into_raw();
-      wasm.__wbg_dfstate_free(ptr, 0);
+    for (let len = 2; len <= STFT_N; len <<= 1) {
+      const ang = ((inverse ? 2 : -2) * Math.PI) / len;
+      const wlenRe = Math.cos(ang);
+      const wlenIm = Math.sin(ang);
+      const half = len >> 1;
+      for (let i = 0; i < STFT_N; i += len) {
+        let wRe = 1;
+        let wIm = 0;
+        for (let j = 0; j < half; j++) {
+          const idx1 = i + j;
+          const idx2 = idx1 + half;
+          const uRe = re[idx1];
+          const uIm = im[idx1];
+          const vRe = re[idx2] * wRe - im[idx2] * wIm;
+          const vIm = re[idx2] * wIm + im[idx2] * wRe;
+          re[idx1] = uRe + vRe;
+          im[idx1] = uIm + vIm;
+          re[idx2] = uRe - vRe;
+          im[idx2] = uIm - vIm;
+          const nextWRe = wRe * wlenRe - wIm * wlenIm;
+          wIm = wRe * wlenIm + wIm * wlenRe;
+          wRe = nextWRe;
+        }
+      }
     }
-  };
-  if (Symbol.dispose) DFState.prototype[Symbol.dispose] = DFState.prototype.free;
-
-  function df_create_default(atten_lim) {
-    const ret = wasm.df_create_default(atten_lim);
-    return ret >>> 0;
-  }
-  function df_get_frame_length(st) {
-    const ret = wasm.df_get_frame_length(st);
-    return ret >>> 0;
-  }
-  function df_process_frame(st, input) {
-    const ptr0 = passArrayF32ToWasm0(input, wasm.__wbindgen_malloc_command_export);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.df_process_frame(st, ptr0, len0);
-    return ret;
-  }
-  function df_set_atten_lim(st, lim_db) {
-    wasm.df_set_atten_lim(st, lim_db);
-  }
-  function __wbg_get_imports() {
-    const import0 = {
-      __proto__: null,
-      __wbg___wbindgen_throw_6b64449b9b9ed33c: function (arg0, arg1) {
-        throw new Error(getStringFromWasm0(arg0, arg1));
-      },
-      __wbg_getRandomValues_cc7f052a444bb2ce: function () {
-        return handleError(function (arg0, arg1) {
-          globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
-        }, arguments);
-      },
-      __wbg_new_from_slice_b6858b485924da4e: function (arg0, arg1) {
-        return new Float32Array(getArrayF32FromWasm0(arg0, arg1));
-      },
-      __wbindgen_init_externref_table: function () {
-        const table = wasm.__wbindgen_externrefs;
-        const offset = table.grow(4);
-        table.set(0, void 0);
-        table.set(offset + 0, void 0);
-        table.set(offset + 1, null);
-        table.set(offset + 2, true);
-        table.set(offset + 3, false);
-      },
-    };
-    return {
-      __proto__: null,
-      "./df_bg.js": import0,
-    };
-  }
-
-  var DFStateFinalization =
-    typeof FinalizationRegistry === "undefined"
-      ? { register: () => {}, unregister: () => {} }
-      : new FinalizationRegistry((ptr) => wasm.__wbg_dfstate_free(ptr >>> 0, 1));
-
-  function addToExternrefTable0(obj) {
-    const idx = wasm.__externref_table_alloc_command_export();
-    wasm.__wbindgen_externrefs.set(idx, obj);
-    return idx;
-  }
-  function getArrayF32FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
-  }
-  function getArrayU8FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
-  }
-
-  var cachedFloat32ArrayMemory0 = null;
-  function getFloat32ArrayMemory0() {
-    if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) {
-      cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
-    }
-    return cachedFloat32ArrayMemory0;
-  }
-
-  var cachedUint8ArrayMemory0 = null;
-  function getUint8ArrayMemory0() {
-    if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
-      cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
-    }
-    return cachedUint8ArrayMemory0;
-  }
-
-  function handleError(f, args) {
-    try {
-      return f.apply(this, args);
-    } catch (e) {
-      const idx = addToExternrefTable0(e);
-      wasm.__wbindgen_exn_store_command_export(idx);
+    if (inverse) {
+      const invN = 1 / STFT_N;
+      for (let i = 0; i < STFT_N; i++) {
+        re[i] *= invN;
+        im[i] *= invN;
+      }
     }
   }
 
-  function passArrayF32ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 4, 4) >>> 0;
-    getFloat32ArrayMemory0().set(arg, ptr / 4);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
-  }
-
-  var cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
-  cachedTextDecoder.decode();
-  var MAX_SAFARI_DECODE_BYTES = 2146435072;
-  var numBytesDecoded = 0;
-  function decodeText(ptr, len) {
-    numBytesDecoded += len;
-    if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
-      cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
-      cachedTextDecoder.decode();
-      numBytesDecoded = len;
-    }
-    return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
-  }
-  function getStringFromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return decodeText(ptr, len);
-  }
-
-  var WASM_VECTOR_LEN = 0;
-  var wasm;
-  function __wbg_finalize_init(instance) {
-    wasm = instance.exports;
-    cachedFloat32ArrayMemory0 = null;
-    cachedUint8ArrayMemory0 = null;
-    wasm.__wbindgen_start();
-    return wasm;
-  }
-  function initSync(module) {
-    if (wasm !== void 0) return wasm;
-    const imports = __wbg_get_imports();
-    if (!(module instanceof WebAssembly.Module)) {
-      module = new WebAssembly.Module(module);
-    }
-    const instance = new WebAssembly.Instance(module, imports);
-    return __wbg_finalize_init(instance);
-  }
-
-  var WORKLET_QUANTUM = 128;
-
-  class KvlDeepFilterProcessor extends AudioWorkletProcessor {
+  class KvlDf3WorkletProcessor extends AudioWorkletProcessor {
     constructor(options) {
       super();
-      this.handle = 0;
-      this.frameLength = 480;
-      this.inputRing = new Float32Array(0);
-      this.outputRing = new Float32Array(0);
-      this.tempFrame = new Float32Array(0);
-      this.writeIn = 0;
-      this.readIn = 0;
-      this.writeOut = 0;
-      this.readOut = 0;
-      this.ready = false;
-      this.bypass = Boolean(options?.processorOptions?.bypass);
-      this.silenceBlocks = 0;
-      this.frameComputeTotalMs = 0;
-      this.frameComputeCount = 0;
-      this.telemetryQuanta = 0;
-
       const opts = options?.processorOptions || {};
-      try {
-        initSync(opts.wasmModule);
-        this.handle = df_create_default(opts.attenuationLimit ?? 100);
-        this.frameLength = df_get_frame_length(this.handle);
-        const ringSize = this.frameLength * 4;
-        this.inputRing = new Float32Array(ringSize);
-        this.outputRing = new Float32Array(ringSize);
-        this.tempFrame = new Float32Array(this.frameLength);
-        this.ready = true;
-        this.port.postMessage({ type: "ready", frameLength: this.frameLength });
-      } catch (err) {
-        this.ready = false;
-        this.port.postMessage({
-          type: "wasm-error",
-          error: err instanceof Error ? err.message : "DeepFilterNet3 WASM init failed",
-        });
+      this.frameLength = opts.frameLength || 480;
+      this.bypass = Boolean(opts.bypass);
+      this.sideCutEnabled = opts.sideCutEnabled !== false;
+      this.workerPort = null;
+      this.workerReady = false;
+
+      // Pre-allocated pool of transferable 480-sample ArrayBuffers (zero per-frame allocation)
+      this.freePool = [];
+      for (let i = 0; i < POOL_SIZE; i++) {
+        this.freePool.push(new ArrayBuffer(this.frameLength * 4));
       }
+
+      // Causal 256-pt STFT Stereo Side-Cut state (zero allocation inside process)
+      this.prevMid = new Float32Array(STFT_HOP);
+      this.prevSide = new Float32Array(STFT_HOP);
+      this.prevOutTail = new Float32Array(STFT_HOP);
+      this.sideCutMono = new Float32Array(STFT_HOP);
+      this.mRe = new Float32Array(STFT_N);
+      this.mIm = new Float32Array(STFT_N);
+      this.sRe = new Float32Array(STFT_N);
+      this.sIm = new Float32Array(STFT_N);
+      this.prevBinGain = new Float32Array(STFT_BINS).fill(1.0);
+
+      // Input framing ring & output jitter ring
+      this.ringSize = this.frameLength * 6; // 2880 samples (60 ms capacity)
+      this.inRing = new Float32Array(this.ringSize);
+      this.inWrite = 0;
+      this.inRead = 0;
+
+      this.outRing = new Float32Array(this.ringSize);
+      this.outWrite = 0;
+      this.outRead = 0;
+      this.primed = false;
+      this.prebufferSamples = this.frameLength; // 1 frame (10 ms) jitter absorption
+
+      // Stall-based watchdog & telemetry state (NEVER trips on music-only silence)
+      this.seqCounter = 0;
+      this.inFlightCount = 0;
+      this.quantaSinceWorkerReturn = 0;
+      this.consecutiveUnderruns = 0;
+      this.totalUnderruns = 0;
+      this.watchdogTripped = false;
+
+      // Separate informational input-silence / DRM guard
+      this.silentInputQuanta = 0;
+      this.drmSilentInput = false;
+
+      // Compute telemetry accumulators
+      this.computeSumMs = 0;
+      this.computeSamples = 0;
+      this.telemetryQuanta = 0;
 
       this.port.onmessage = (event) => {
         const data = event.data || {};
-        if (typeof data.bypass === "boolean") {
+        if (data.type === "attach-worker-port" && data.port) {
+          this.workerPort = data.port;
+          this.workerReady = true;
+          this.workerPort.onmessage = (ev) => this.handleWorkerReturn(ev.data);
+        } else if (typeof data.bypass === "boolean") {
+          const wasBypassed = this.bypass;
           this.bypass = data.bypass;
-          if (!this.bypass) this.silenceBlocks = 0;
-        }
-        if (typeof data.attenuationLimit === "number" && this.ready) {
-          df_set_atten_lim(this.handle, data.attenuationLimit);
+          if (wasBypassed && !this.bypass) {
+            this.inWrite = 0;
+            this.inRead = 0;
+            this.outWrite = 0;
+            this.outRead = 0;
+            this.primed = false;
+            this.watchdogTripped = false;
+            this.quantaSinceWorkerReturn = 0;
+            this.consecutiveUnderruns = 0;
+          }
+        } else if (typeof data.sideCutEnabled === "boolean") {
+          this.sideCutEnabled = data.sideCutEnabled;
         }
       };
     }
 
-    available(write, read) {
-      const len = this.inputRing.length;
-      return (write - read + len) % len;
+    ringAvailable(write, read) {
+      return (write - read + this.ringSize) % this.ringSize;
+    }
+
+    handleWorkerReturn(msg) {
+      if (!msg) return;
+      if (msg.buffer) {
+        if (msg.type === "frame-out" && msg.ok) {
+          const outSamples = new Float32Array(msg.buffer);
+          let hasNonFinite = false;
+          for (let i = 0; i < outSamples.length; i++) {
+            const s = outSamples[i];
+            if (!Number.isFinite(s)) {
+              hasNonFinite = true;
+              break;
+            }
+            this.outRing[this.outWrite] = Math.max(-0.98, Math.min(0.98, s));
+            this.outWrite = (this.outWrite + 1) % this.ringSize;
+          }
+          if (hasNonFinite) {
+            this.tripStallWatchdog("Non-finite NaN/Inf sample from DeepFilterNet3 Worker");
+          } else {
+            this.computeSumMs += msg.computeMs || 0;
+            this.computeSamples++;
+            this.quantaSinceWorkerReturn = 0;
+          }
+        } else if (msg.type === "worker-error") {
+          this.tripStallWatchdog(msg.error || "DeepFilterNet3 Worker frame error");
+        }
+        // Return ArrayBuffer to reusable pool (zero GC allocation)
+        if (this.freePool.length < POOL_SIZE) {
+          this.freePool.push(msg.buffer);
+        }
+      }
+      if (this.inFlightCount > 0) this.inFlightCount--;
+    }
+
+    tripStallWatchdog(reason) {
+      if (this.watchdogTripped) return;
+      this.watchdogTripped = true;
+      this.bypass = true;
+      this.port.postMessage({ type: "watchdog-tripped", reason });
+    }
+
+    runCausalSideCut(inL, inR, len) {
+      // len is always 128 in Web Audio; guard just in case
+      if (len !== STFT_HOP) {
+        for (let i = 0; i < len; i++) {
+          this.sideCutMono[i] = 0.5 * (inL[i] + inR[i]);
+        }
+        return;
+      }
+
+      // Build 256-sample frame from [prevHalf, currentHalf]
+      for (let i = 0; i < STFT_HOP; i++) {
+        const w0 = SINE_WIN[i];
+        this.mRe[i] = this.prevMid[i] * w0;
+        this.mIm[i] = 0;
+        this.sRe[i] = this.prevSide[i] * w0;
+        this.sIm[i] = 0;
+
+        const m = 0.5 * (inL[i] + inR[i]);
+        const s = 0.5 * (inL[i] - inR[i]);
+        this.prevMid[i] = m;
+        this.prevSide[i] = s;
+
+        const w1 = SINE_WIN[STFT_HOP + i];
+        this.mRe[STFT_HOP + i] = m * w1;
+        this.mIm[STFT_HOP + i] = 0;
+        this.sRe[STFT_HOP + i] = s * w1;
+        this.sIm[STFT_HOP + i] = 0;
+      }
+
+      fft256(this.mRe, this.mIm, false);
+      fft256(this.sRe, this.sIm, false);
+
+      for (let k = 0; k < STFT_BINS; k++) {
+        const mPow = this.mRe[k] * this.mRe[k] + this.mIm[k] * this.mIm[k];
+        const sPow = this.sRe[k] * this.sRe[k] + this.sIm[k] * this.sIm[k];
+        const sideRatio = sPow / (mPow + 1e-10);
+        // Penalize stereo-wide bins where Side dominates; preserve center-panned speech (sPow << mPow)
+        const targetGain = Math.max(0.12, 1.0 / (1.0 + 2.2 * sideRatio));
+        const alpha = targetGain > this.prevBinGain[k] ? 0.55 : 0.28;
+        const g = this.prevBinGain[k] + alpha * (targetGain - this.prevBinGain[k]);
+        this.prevBinGain[k] = g;
+
+        this.mRe[k] *= g;
+        this.mIm[k] *= g;
+        if (k > 0 && k < STFT_N / 2) {
+          const mirror = STFT_N - k;
+          this.mRe[mirror] *= g;
+          this.mIm[mirror] *= g;
+        }
+      }
+
+      fft256(this.mRe, this.mIm, true);
+
+      // Overlap-add: output first 128 samples with previous tail, save second 128 as new tail
+      for (let i = 0; i < STFT_HOP; i++) {
+        this.sideCutMono[i] = this.prevOutTail[i] + this.mRe[i] * SINE_WIN[i];
+        this.prevOutTail[i] = this.mRe[STFT_HOP + i] * SINE_WIN[STFT_HOP + i];
+      }
     }
 
     process(inputs, outputs) {
@@ -222,87 +269,126 @@
 
       const len = inL.length;
 
-      // True stereo passthrough when bypassed or before WASM init completes
-      if (!this.ready || this.bypass) {
-        outL.set(inL);
-        if (outR !== outL) outR.set(inR);
-        return true;
-      }
-
-      const ring = this.inputRing.length;
+      // Check input energy solely for informational DRM / paused-tab indicator (never trips bypass)
       let inEnergy = 0;
       for (let i = 0; i < len; i++) {
         const l = inL[i];
         const r = inR[i];
         inEnergy += l * l + r * r;
-        // Mid extraction cancels wide-panned stereo accompaniment before DeepFilterNet3
-        this.inputRing[this.writeIn] = 0.5 * (l + r);
-        this.writeIn = (this.writeIn + 1) % ring;
+      }
+      if (inEnergy < 1e-9) {
+        this.silentInputQuanta++;
+        if (this.silentInputQuanta >= 75) {
+          this.drmSilentInput = true;
+        }
+      } else {
+        this.silentInputQuanta = 0;
+        this.drmSilentInput = false;
       }
 
-      while (this.available(this.writeIn, this.readIn) >= this.frameLength) {
-        for (let i = 0; i < this.frameLength; i++) {
-          this.tempFrame[i] = this.inputRing[this.readIn];
-          this.readIn = (this.readIn + 1) % ring;
-        }
-        const t0 = typeof performance !== "undefined" ? performance.now() : 0;
-        const processed = df_process_frame(this.handle, this.tempFrame);
-        const dt = typeof performance !== "undefined" ? performance.now() - t0 : 0;
-        this.frameComputeTotalMs += dt;
-        this.frameComputeCount++;
-
-        for (let i = 0; i < processed.length; i++) {
-          const s = processed[i];
-          this.outputRing[this.writeOut] = Number.isFinite(s)
-            ? Math.max(-0.98, Math.min(0.98, s))
-            : 0;
-          this.writeOut = (this.writeOut + 1) % ring;
-        }
+      // True stereo passthrough when bypassed or before Worker is attached
+      if (this.bypass || !this.workerReady || !this.workerPort) {
+        outL.set(inL);
+        if (outR !== outL) outR.set(inR);
+        return true;
       }
 
-      let outEnergy = 0;
-      if (this.available(this.writeOut, this.readOut) >= WORKLET_QUANTUM) {
-        let pos = this.readOut;
+      // Stage 1: Causal Stereo Side-Cut pre-stage (or clean Mid sum when toggled OFF)
+      if (this.sideCutEnabled && input.length > 1) {
+        this.runCausalSideCut(inL, inR, len);
         for (let i = 0; i < len; i++) {
-          const y = this.outputRing[pos];
+          this.inRing[this.inWrite] = this.sideCutMono[i];
+          this.inWrite = (this.inWrite + 1) % this.ringSize;
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          this.inRing[this.inWrite] = 0.5 * (inL[i] + inR[i]);
+          this.inWrite = (this.inWrite + 1) % this.ringSize;
+        }
+      }
+
+      // Stage 2: Dispatch 480-sample frames to dedicated Worker using pooled ArrayBuffers
+      while (this.ringAvailable(this.inWrite, this.inRead) >= this.frameLength) {
+        if (this.freePool.length === 0) {
+          // Pool exhausted -> Worker is stalled/backed up
+          this.quantaSinceWorkerReturn++;
+          break;
+        }
+        const buf = this.freePool.pop();
+        const view = new Float32Array(buf);
+        for (let i = 0; i < this.frameLength; i++) {
+          view[i] = this.inRing[this.inRead];
+          this.inRead = (this.inRead + 1) % this.ringSize;
+        }
+        this.inFlightCount++;
+        this.workerPort.postMessage({ type: "frame", buffer: buf, seq: ++this.seqCounter }, [buf]);
+      }
+
+      // Track Worker stall deadline while frames are in flight (~75 quanta ≈ 200 ms @ 48 kHz)
+      if (this.inFlightCount > 0) {
+        this.quantaSinceWorkerReturn++;
+        if (this.quantaSinceWorkerReturn >= 75) {
+          this.tripStallWatchdog("Worker heartbeat stall (>200 ms without frame return)");
+          outL.set(inL);
+          if (outR !== outL) outR.set(inR);
+          return true;
+        }
+      }
+
+      // Stage 3: Read enhanced frames from jitter ring buffer
+      const availOut = this.ringAvailable(this.outWrite, this.outRead);
+      if (!this.primed) {
+        if (availOut >= this.prebufferSamples) {
+          this.primed = true;
+        } else {
+          outL.fill(0);
+          if (outR !== outL) outR.fill(0);
+          return true;
+        }
+      }
+
+      if (availOut >= len) {
+        this.consecutiveUnderruns = 0;
+        let pos = this.outRead;
+        for (let i = 0; i < len; i++) {
+          const y = this.outRing[pos];
           outL[i] = y;
           if (outR !== outL) outR[i] = y;
-          outEnergy += y * y;
-          pos = (pos + 1) % ring;
+          pos = (pos + 1) % this.ringSize;
         }
-        this.readOut = (this.readOut + len) % ring;
+        this.outRead = (this.outRead + len) % this.ringSize;
       } else {
+        // Real ring underrun (Worker missed deadline)
+        this.totalUnderruns++;
+        this.consecutiveUnderruns++;
         outL.fill(0);
         if (outR !== outL) outR.fill(0);
-      }
-
-      // 200 ms silence watchdog (~75 blocks @ 128 samples / 48 kHz)
-      if (inEnergy > 1e-5 && outEnergy < 1e-9) {
-        this.silenceBlocks++;
-        if (this.silenceBlocks >= 75) {
-          this.bypass = true;
-          this.port.postMessage({
-            type: "watchdog-tripped",
-            reason: "200ms silence detected in DeepFilterNet3 output",
-          });
+        if (this.consecutiveUnderruns >= 15) {
+          this.tripStallWatchdog("Sustained audio ring underruns (Worker missed frame deadlines)");
         }
-      } else {
-        this.silenceBlocks = 0;
       }
 
       this.telemetryQuanta++;
-      if (this.telemetryQuanta >= 75 && this.frameComputeCount > 0) {
-        const avgFrameMs = this.frameComputeTotalMs / this.frameComputeCount;
-        // 480-sample ring buffering + 3-frame (30 ms) DeepFilterNet3 algorithmic latency + compute
-        const estimatedDeltaMs = 30.0 + (this.frameLength / 48000) * 1000 + avgFrameMs;
+      if (this.telemetryQuanta >= 75) {
+        const avgFrameMs =
+          this.computeSamples > 0 ? this.computeSumMs / this.computeSamples : 0;
+        // Estimated pipeline delay: 10 ms framing + 30 ms DF3 lookahead + 10 ms jitter buffer + compute
+        // (Estimate only — physical wired clap test is the Gate 2 latency arbiter)
+        const sideCutDelayMs = this.sideCutEnabled ? (STFT_HOP / sampleRate) * 1000 : 0;
+        const estimatedDeltaMs =
+          30.0 + (this.frameLength / sampleRate) * 1000 * 2 + sideCutDelayMs + avgFrameMs;
+
         this.port.postMessage({
           type: "telemetry",
-          avgBlockMs: avgFrameMs,
-          deltaMs: estimatedDeltaMs,
-          runtimeLabel: "DeepFilterNet3 WASM (48 kHz)",
+          avgFrameMs,
+          estimatedDeltaMs,
+          underrunCount: this.totalUnderruns,
+          drmSilentInput: this.drmSilentInput,
+          runtimeLabel: "DeepFilterNet3 Worker WASM (48 kHz)",
         });
-        this.frameComputeTotalMs = 0;
-        this.frameComputeCount = 0;
+
+        this.computeSumMs = 0;
+        this.computeSamples = 0;
         this.telemetryQuanta = 0;
       }
 
@@ -310,5 +396,5 @@
     }
   }
 
-  registerProcessor("kvl-df3-processor", KvlDeepFilterProcessor);
+  registerProcessor("kvl-df3-processor", KvlDf3WorkletProcessor);
 })();
