@@ -70,6 +70,7 @@ jobs:
               "public/models/df_bg.wasm",
               "public/models/fastenhancer_l_48k.onnx",
               "public/models/gtcrn_simple.onnx",
+              "public/ort/ort.wasm.min.js",
               "public/ort/ort-wasm-simd-threaded.wasm",
               "public/ort/ort-wasm-simd-threaded.mjs",
             ];
@@ -79,10 +80,16 @@ jobs:
                 throw new Error(`SHA-256 mismatch for ${file}: ${hash} not found in THIRD_PARTY_NOTICES.md`);
               }
             }
-            console.log("Extension JS syntax, MV3 manifest/CSP/USER_MEDIA, and SHA-256 provenance checks passed.");
+            for (const sz of ["16", "32", "48", "128"]) {
+              const iconPath = m.icons?.[sz];
+              if (!iconPath || !fs.existsSync("extension/" + iconPath)) {
+                throw new Error("Missing extension icon for size " + sz);
+              }
+            }
+            console.log("Extension JS syntax, MV3 manifest/CSP/USER_MEDIA, icon assets, and SHA-256 provenance checks passed.");
           '
 
-      - name: Package unpacked MV3 extension ZIP with offline DeepFilterNet3 WASM, Gate-0 assets, and GPLv3 notices
+      - name: Package unpacked MV3 extension ZIP with offline DeepFilterNet3 WASM, FastEnhancer-L 48k ONNX, Gate-0 assets, and GPLv3 notices
         run: |
           mkdir -p dist-extension/models dist-extension/ort
           cp -r extension/* dist-extension/
@@ -91,10 +98,14 @@ jobs:
           cp public/models/df_bg.wasm dist-extension/models/df_bg.wasm
           cp public/models/fastenhancer_l_48k.onnx dist-extension/models/fastenhancer_l_48k.onnx
           cp public/models/gtcrn_simple.onnx dist-extension/models/gtcrn_simple.onnx
+          cp public/ort/ort.wasm.min.js dist-extension/ort/ort.wasm.min.js
           cp public/ort/ort-wasm-simd-threaded.mjs dist-extension/ort/ort-wasm-simd-threaded.mjs
           cp public/ort/ort-wasm-simd-threaded.wasm dist-extension/ort/ort-wasm-simd-threaded.wasm
-          ls -lh dist-extension/models/ dist-extension/ort/
+          ls -lh dist-extension/models/ dist-extension/ort/ dist-extension/icons/
           test -s dist-extension/models/df_bg.wasm
+          test -s dist-extension/models/fastenhancer_l_48k.onnx
+          test -s dist-extension/ort/ort.wasm.min.js
+          test -s dist-extension/icons/icon-128.png
           test -s dist-extension/THIRD_PARTY_NOTICES.md
           cd dist-extension && zip -r ../keep-voice-live-mv3-spike.zip .
 
