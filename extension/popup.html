@@ -135,40 +135,64 @@
     <p class="sub">100% local MV3 spike · Worker WASM · zero cloud</p>
 
     <select id="modelSelect" aria-label="Live Extension Engine">
-      <option value="deepfilternet3">DeepFilterNet3 (Real 48 kHz Worker WASM)</option>
+      <option value="deepfilternet3">DeepFilterNet3 (48 kHz Worker WASM · Recommended)</option>
       <option value="causal-mid-side-dsp">Causal Stereo M/S DSP (0.00 MB Baseline)</option>
+      <option value="fastenhancer-l-48k">FastEnhancer-L 48k (Experimental ONNX · 17.2 ms)</option>
     </select>
 
-    <div class="panel" id="dfControls">
-      <div class="ctrl-head">
-        <span>Attenuation Limit (Gate 1 Sweep)</span>
-        <span class="mono" id="attenVal">28 dB</span>
+    <div class="panel" id="fastEnhancerPanel" style="display: none;">
+      <div class="ctrl-head" style="margin-bottom: 3px;">
+        <span>FastEnhancer-L 48k Weights</span>
+        <span class="mono" id="feWeightBadge">Bundled MIT</span>
       </div>
-      <div class="row" style="margin-bottom: 5px;">
-        <button type="button" class="preset" data-atten="18">18 dB</button>
-        <button type="button" class="preset" data-atten="28">28 dB</button>
-        <button type="button" class="preset" data-atten="40">40 dB</button>
-        <button type="button" class="preset" data-atten="100">100 dB</button>
+      <div class="hint" id="feWeightInfo" style="margin-bottom: 7px;">
+        Using bundled MIT baseline. Load your DnR-v3 music-removal .onnx once in an extension tab to persist locally.
       </div>
-      <input id="attenSlider" type="range" min="10" max="100" step="2" value="28" />
+      <div class="row" style="margin-bottom: 0;">
+        <button id="openWeightsBtn" type="button">Load Custom .onnx in Tab</button>
+      </div>
+    </div>
+
+    <div class="panel" id="neuralControls">
+      <div id="dfOnlyControls">
+        <div class="ctrl-head">
+          <span>Attenuation Limit (Music Suppression Depth)</span>
+          <span class="mono" id="attenVal">32 dB</span>
+        </div>
+        <div class="row" style="margin-bottom: 5px;">
+          <button type="button" class="preset" data-atten="24">24 dB</button>
+          <button type="button" class="preset" data-atten="32">32 dB</button>
+          <button type="button" class="preset" data-atten="45">45 dB</button>
+          <button type="button" class="preset" data-atten="100">100 dB</button>
+        </div>
+        <input id="attenSlider" type="range" min="10" max="100" step="2" value="32" />
+
+        <div class="ctrl-head">
+          <span>Post-Filter Beta</span>
+          <span class="mono" id="betaVal">0.015</span>
+        </div>
+        <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.015" />
+      </div>
 
       <div class="ctrl-head">
-        <span>Post-Filter Beta</span>
-        <span class="mono" id="betaVal">0.02</span>
-      </div>
-      <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.02" />
-
-      <div class="ctrl-head">
-        <span>Dry Mid Blend (Fast-Dip Smoothing)</span>
+        <span>Dry Mid Blend (0% = Max Music Cut)</span>
         <span class="mono" id="dryBlendVal">0%</span>
       </div>
-      <input id="dryBlendSlider" type="range" min="0" max="25" step="5" value="0" />
+      <input id="dryBlendSlider" type="range" min="0" max="25" step="1" value="0" />
 
       <label class="toggle-row">
+        <input id="smoothTransitionsToggle" type="checkbox" checked />
+        <div>
+          <strong>Smooth Wet Transitions (Zero Dry Bleed)</strong>
+          <div class="hint">Softens word-entry edges and gently settles residual music during pauses without leaking dry audio.</div>
+        </div>
+      </label>
+
+      <label class="toggle-row" style="margin-top: 6px;">
         <input id="levelerToggle" type="checkbox" checked />
         <div>
-          <strong>Speech Auto-Leveler (+6 dB max)</strong>
-          <div class="hint">Learns video's natural voice in ~2.5s, glides slowly on speech, auto re-learns on video shift.</div>
+          <strong>Gentle Voice Leveler (+3 / -5 dB max)</strong>
+          <div class="hint">Phrase-averaged ±2.5 dB deadband with slow 0.65–2.0s glide; never boosts music breaks.</div>
         </div>
       </label>
 
@@ -176,7 +200,7 @@
         <input id="sideCutToggle" type="checkbox" checked />
         <div>
           <strong>Stereo Side-Cut Pre-Filter</strong>
-          <div class="hint">Reduces wide-panned music before DF3. Turn OFF for stereo interviews or room recordings.</div>
+          <div class="hint">Strong smoothed wide-music cut before DF3. Turn OFF for stereo interviews.</div>
         </div>
       </label>
     </div>
@@ -188,10 +212,12 @@
 
     <div class="row">
       <button id="restoreBtn" type="button" disabled>Restore Original Audio</button>
+      <button id="resetDefaultsBtn" type="button">Reset Defaults</button>
     </div>
 
     <div class="metrics" id="metricsBox">
       State: Idle<br />
+      Captured Tab: —<br />
       Runtime: —<br />
       Sample Rate: —<br />
       Est. Delay: —<br />

@@ -38,10 +38,11 @@ Under GPLv3 Section 6, this document records the upstream source repositories, v
 
 ---
 
-## 4. ONNX Runtime Web (`ort/ort-wasm-simd-threaded.{wasm,mjs}`)
+## 4. ONNX Runtime Web (`ort/ort.wasm.min.js`, `ort/ort-wasm-simd-threaded.{wasm,mjs}`)
 - **Upstream Source:** `https://github.com/microsoft/onnxruntime`
 - **NPM Package & Version:** `onnxruntime-web@1.31.1`
 - **License:** **MIT License**
+- **SHA-256 (`ort.wasm.min.js`):** `b8a78c408c40da65fdc8ba0846f7b2948e92a4c6d6b23cc8e4165e428ad95443`
 - **SHA-256 (`ort-wasm-simd-threaded.wasm`):** `4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d`
 - **SHA-256 (`ort-wasm-simd-threaded.mjs`):** `30ed0b5cd1182ede931fea448afb567d4dc705ec957af09f108a2be5f770dac3`
 - **Corresponding Source Build Recipe:** Official release binaries built from `microsoft/onnxruntime` (`js/web`) with Emscripten WASM SIMD enabled (`./build.sh --config Release --build_wasm --enable_wasm_simd --enable_wasm_threads`). Executed strictly single-threaded (`ort.env.wasm.numThreads = 1`) with zero `SharedArrayBuffer`.
