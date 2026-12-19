@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   postFilterBeta: 0.02,
   levelerEnabled: true,
   dryBlendPct: 0,
+  customFastEnhancerMeta: null,
 };
 
 const DEFAULT_SESSION = {
@@ -20,6 +21,7 @@ const DEFAULT_SESSION = {
   bypass: false,
   tabId: null,
   runtimeLabel: 'Idle',
+  frameLength: 480,
   sampleRate: null,
   sampleRateMismatch: false,
   avgFrameMs: 0,
@@ -135,20 +137,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await ensureOffscreenDocument();
         const settings = await getSettings();
 
+        const startingLabel =
+          settings.model === 'causal-mid-side-dsp'
+            ? 'Causal Stereo M/S DSP (0.00 MB)'
+            : settings.model === 'fastenhancer-l-48k'
+            ? 'Starting FastEnhancer-L 48k ONNX Worker...'
+            : 'Starting DeepFilterNet3 Worker WASM...';
+
         await updateSession({
           active: true,
           bypass: false,
           tabId: tab.id,
-          runtimeLabel:
-            settings.model === 'causal-mid-side-dsp'
-              ? 'Causal Stereo M/S DSP (0.00 MB)'
-              : 'Starting DeepFilterNet3 Worker WASM...',
+          runtimeLabel: startingLabel,
+          frameLength: settings.model === 'fastenhancer-l-48k' ? 200 : 480,
           avgFrameMs: 0,
           estimatedDeltaMs: 0,
           arrivalP50Ms: 0,
           arrivalP99Ms: 0,
           arrivalMaxMs: 0,
-          targetBufferFrames: 2,
+          targetBufferFrames: settings.model === 'fastenhancer-l-48k' ? 5 : 2,
           underrunCount: 0,
           levelerPhase: settings.levelerEnabled !== false ? 'learning' : 'off',
           levelerRefDb: null,
@@ -232,6 +239,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           // Not active yet
         }
         sendResponse({ ok: true });
+      } else if (msg.type === 'RELOAD_MODEL_WEIGHTS') {
+        if ('customFastEnhancerMeta' in msg) {
+          await saveSettings({ customFastEnhancerMeta: msg.customFastEnhancerMeta || null });
+          if (telemetryPorts.size > 0) {
+            broadcastSnapshot(await getFullSnapshot());
+          }
+        }
+        try {
+          await chrome.runtime.sendMessage({ type: 'OFFSCREEN_RELOAD_WEIGHTS' });
+        } catch {
+          // Offscreen may not be running
+        }
+        sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_STATUS') {
         await updateSession({
           runtimeLabel: msg.runtimeLabel || 'Active',
@@ -242,6 +262,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
         await updateSession({
+          frameLength: msg.frameLength ?? 480,
           avgFrameMs: msg.avgFrameMs,
           estimatedDeltaMs: msg.estimatedDeltaMs,
           arrivalP50Ms: msg.arrivalP50Ms ?? 0,

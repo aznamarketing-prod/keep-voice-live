@@ -18,13 +18,11 @@
   const STFT_N = 256;
   const STFT_HOP = 128; // Matches Web Audio 128-sample render quantum
   const STFT_BINS = STFT_N / 2 + 1;
-  const POOL_SIZE = 10;
+  const POOL_SIZE = 16;
 
-  const MIN_BUFFER_FRAMES = 2; // 20 ms initial prebuffer
-  const MAX_BUFFER_FRAMES = 4; // 40 ms hard cap to respect Gate 2 (<= 80 ms / < 100 ms clap test)
   const CROSSFADE_SAMPLES = 96; // 2.0 ms raised-cosine ramp @ 48 kHz (64-128 range; confirm by ear)
   const GAP_RING_SIZE = 200;
-  const META_RING_SIZE = 16;
+  const META_RING_SIZE = 32;
 
   // Periodic sine window (perfect COLA at 50% overlap: sin^2(x) + sin^2(x + pi/2) === 1.0)
   const SINE_WIN = new Float32Array(STFT_N);
@@ -126,6 +124,16 @@
       super();
       const opts = options?.processorOptions || {};
       this.frameLength = opts.frameLength || 480;
+      this.modelLookaheadSamples =
+        typeof opts.modelLookaheadSamples === "number"
+          ? opts.modelLookaheadSamples
+          : this.frameLength * 3;
+      this.runtimeLabel = opts.runtimeLabel || "DeepFilterNet3 Worker WASM (48 kHz)";
+      this.minBufferFrames = Math.max(2, Math.round((0.02 * 48000) / this.frameLength));
+      this.maxBufferFrames = Math.max(4, Math.round((0.04 * 48000) / this.frameLength));
+      this.trimHeadroomFrames = Math.max(2, Math.ceil((this.minBufferFrames * 0.6)));
+      this.shrinkP99ThresholdMs = Math.max(7.0, (this.frameLength / 48000) * 1000 * 1.4);
+
       this.bypass = Boolean(opts.bypass);
       this.sideCutEnabled = opts.sideCutEnabled !== false;
       this.levelerEnabled = opts.levelerEnabled !== false;
@@ -133,7 +141,7 @@
       this.workerPort = null;
       this.workerReady = false;
 
-      // Pre-allocated pool of transferable 480-sample ArrayBuffers
+      // Pre-allocated pool of transferable frame-sized ArrayBuffers
       this.freePool = [];
       for (let i = 0; i < POOL_SIZE; i++) {
         this.freePool.push(new ArrayBuffer(this.frameLength * 4));
@@ -155,8 +163,8 @@
         this.binPenalty[k] = freq >= 250 && freq <= 3400 ? 0.85 : 1.15;
       }
 
-      // Input framing ring & adaptive output jitter ring (8 frames = 80 ms capacity)
-      this.ringSize = this.frameLength * 8;
+      // Input framing ring & adaptive output jitter ring (minimum 4096 samples headroom)
+      this.ringSize = Math.max(4096, this.frameLength * 16);
       this.inRing = new Float32Array(this.ringSize);
       this.inWrite = 0;
       this.inRead = 0;
@@ -165,7 +173,7 @@
       this.outWrite = 0;
       this.outRead = 0;
       this.primed = false;
-      this.targetBufferFrames = MIN_BUFFER_FRAMES;
+      this.targetBufferFrames = this.minBufferFrames;
 
       // Time-aligned dry Mid delay ring for optional 0-25% Dry Blend
       this.dryRingSize = 8192;
@@ -355,7 +363,7 @@
             this.outWrite = (this.outWrite + 1) % this.ringSize;
           }
           if (hasNonFinite) {
-            this.tripStallWatchdog("Non-finite NaN/Inf sample from DeepFilterNet3 Worker");
+            this.tripStallWatchdog(`Non-finite NaN/Inf sample from Worker`);
           } else {
             this.metaInDb[this.metaWrite] = typeof msg.inRmsDb === "number" ? msg.inRmsDb : -120;
             this.metaOutDb[this.metaWrite] = typeof msg.outRmsDb === "number" ? msg.outRmsDb : -120;
@@ -368,7 +376,7 @@
             this.quantaSinceWorkerReturn = 0;
           }
         } else if (msg.type === "worker-error") {
-          this.tripStallWatchdog(msg.error || "DeepFilterNet3 Worker frame error");
+          this.tripStallWatchdog(msg.error || "Worker frame error");
         }
         if (this.freePool.length < POOL_SIZE) {
           this.freePool.push(msg.buffer);
@@ -651,11 +659,11 @@
       if (!this.primed) {
         if (availOut >= targetPrebufferSamples) {
           this.primed = true;
-          // Align dry Mid read pointer to exact pipeline delay (DF3 1440-sample lookahead + queued samples)
+          // Align dry Mid read pointer to exact pipeline delay (model lookahead + queued samples)
           const availIn = this.ringAvailable(this.inWrite, this.inRead);
           const sideCutSamples = this.sideCutEnabled && input.length > 1 ? STFT_HOP : 0;
           const totalDelaySamples =
-            this.frameLength * 3 + availIn + this.inFlightCount * this.frameLength + availOut + sideCutSamples;
+            this.modelLookaheadSamples + availIn + this.inFlightCount * this.frameLength + availOut + sideCutSamples;
           this.dryRead =
             (this.dryWrite - Math.min(this.dryRingSize - 256, totalDelaySamples) + this.dryRingSize) %
             this.dryRingSize;
@@ -676,8 +684,8 @@
         }
       }
 
-      // Backlog drift guard: smoothly crossfade-trim if > (target + 2) frames queued
-      if (!this.trimActive && availOut > (this.targetBufferFrames + 2) * this.frameLength) {
+      // Backlog drift guard: smoothly crossfade-trim if > (target + headroom) frames queued
+      if (!this.trimActive && availOut > (this.targetBufferFrames + this.trimHeadroomFrames) * this.frameLength) {
         this.startCrossfadeTrim(availOut - targetPrebufferSamples);
         availOut = this.ringAvailable(this.outWrite, this.outRead);
       }
@@ -686,12 +694,12 @@
         this.consecutiveUnderruns = 0;
         this.cleanQuantaSinceUnderrun++;
 
-        // Slow adaptive shrink back toward 2 frames after 20 s clean playback & p99 < 14 ms
+        // Slow adaptive shrink back toward minBufferFrames after 20 s clean playback & p99 below threshold
         if (
           this.cleanQuantaSinceUnderrun >= 7500 &&
-          this.targetBufferFrames > MIN_BUFFER_FRAMES &&
+          this.targetBufferFrames > this.minBufferFrames &&
           this.arrivalP99Ms > 0 &&
-          this.arrivalP99Ms < 14.0 &&
+          this.arrivalP99Ms < this.shrinkP99ThresholdMs &&
           !this.trimActive
         ) {
           this.targetBufferFrames--;
@@ -791,7 +799,7 @@
             recentUnderruns++;
           }
         }
-        if (recentUnderruns >= 3 && this.targetBufferFrames < MAX_BUFFER_FRAMES) {
+        if (recentUnderruns >= 3 && this.targetBufferFrames < this.maxBufferFrames) {
           this.targetBufferFrames++;
           this.underrunQuantaRing.fill(-999999);
           this.primed = false; // Re-prime cleanly to new targetBufferFrames on recovery
@@ -841,17 +849,18 @@
           );
         }
 
-        // Estimated pipeline delay: 10 ms framing + 30 ms DF3 lookahead + adaptive buffer + Side-Cut + compute
+        // Estimated pipeline delay: framing + model lookahead + adaptive buffer + Side-Cut + compute
         // (Unmeasured estimate only — physical wired clap test < 100 ms decides Gate 2)
         const sideCutDelayMs = this.sideCutEnabled ? (STFT_HOP / sampleRate) * 1000 : 0;
         const estimatedDeltaMs =
-          30.0 +
-          ((1 + this.targetBufferFrames) * this.frameLength / sampleRate) * 1000 +
+          (this.modelLookaheadSamples / sampleRate) * 1000 +
+          (((1 + this.targetBufferFrames) * this.frameLength) / sampleRate) * 1000 +
           sideCutDelayMs +
           avgFrameMs;
 
         this.port.postMessage({
           type: "telemetry",
+          frameLength: this.frameLength,
           avgFrameMs,
           estimatedDeltaMs,
           arrivalP50Ms: this.arrivalP50Ms,
@@ -863,7 +872,7 @@
           levelerRefDb: this.targetSpeechDb,
           levelerGainDb: this.currentGainDb,
           drmSilentInput: this.drmSilentInput,
-          runtimeLabel: "DeepFilterNet3 Worker WASM (48 kHz)",
+          runtimeLabel: this.runtimeLabel,
         });
 
         this.computeSumMs = 0;

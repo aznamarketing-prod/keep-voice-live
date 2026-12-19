@@ -135,28 +135,44 @@
     <p class="sub">100% local MV3 spike · Worker WASM · zero cloud</p>
 
     <select id="modelSelect" aria-label="Live Extension Engine">
-      <option value="deepfilternet3">DeepFilterNet3 (Real 48 kHz Worker WASM)</option>
+      <option value="deepfilternet3">DeepFilterNet3 (48 kHz Worker WASM · 30 ms)</option>
+      <option value="fastenhancer-l-48k">FastEnhancer-L 48k (ONNX WASM · 17.2 ms)</option>
       <option value="causal-mid-side-dsp">Causal Stereo M/S DSP (0.00 MB Baseline)</option>
     </select>
 
-    <div class="panel" id="dfControls">
-      <div class="ctrl-head">
-        <span>Attenuation Limit (Gate 1 Sweep)</span>
-        <span class="mono" id="attenVal">28 dB</span>
+    <div class="panel" id="fastEnhancerPanel" style="display: none;">
+      <div class="ctrl-head" style="margin-bottom: 3px;">
+        <span>FastEnhancer-L 48k Weights</span>
+        <span class="mono" id="feWeightBadge">Bundled MIT</span>
       </div>
-      <div class="row" style="margin-bottom: 5px;">
-        <button type="button" class="preset" data-atten="18">18 dB</button>
-        <button type="button" class="preset" data-atten="28">28 dB</button>
-        <button type="button" class="preset" data-atten="40">40 dB</button>
-        <button type="button" class="preset" data-atten="100">100 dB</button>
+      <div class="hint" id="feWeightInfo" style="margin-bottom: 7px;">
+        Using bundled MIT baseline. Load your DnR-v3 music-removal .onnx once in an extension tab to persist locally.
       </div>
-      <input id="attenSlider" type="range" min="10" max="100" step="2" value="28" />
+      <div class="row" style="margin-bottom: 0;">
+        <button id="openWeightsBtn" type="button">Load Custom .onnx in Tab</button>
+      </div>
+    </div>
 
-      <div class="ctrl-head">
-        <span>Post-Filter Beta</span>
-        <span class="mono" id="betaVal">0.02</span>
+    <div class="panel" id="neuralControls">
+      <div id="dfOnlyControls">
+        <div class="ctrl-head">
+          <span>Attenuation Limit (Gate 1 Sweep)</span>
+          <span class="mono" id="attenVal">28 dB</span>
+        </div>
+        <div class="row" style="margin-bottom: 5px;">
+          <button type="button" class="preset" data-atten="18">18 dB</button>
+          <button type="button" class="preset" data-atten="28">28 dB</button>
+          <button type="button" class="preset" data-atten="40">40 dB</button>
+          <button type="button" class="preset" data-atten="100">100 dB</button>
+        </div>
+        <input id="attenSlider" type="range" min="10" max="100" step="2" value="28" />
+
+        <div class="ctrl-head">
+          <span>Post-Filter Beta</span>
+          <span class="mono" id="betaVal">0.02</span>
+        </div>
+        <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.02" />
       </div>
-      <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.02" />
 
       <div class="ctrl-head">
         <span>Dry Mid Blend (Fast-Dip Smoothing)</span>
@@ -176,7 +192,7 @@
         <input id="sideCutToggle" type="checkbox" checked />
         <div>
           <strong>Stereo Side-Cut Pre-Filter</strong>
-          <div class="hint">Reduces wide-panned music before DF3. Turn OFF for stereo interviews or room recordings.</div>
+          <div class="hint">Reduces wide-panned music before neural stage. Turn OFF for stereo interviews or room recordings.</div>
         </div>
       </label>
     </div>
