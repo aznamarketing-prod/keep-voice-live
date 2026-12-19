@@ -6,13 +6,18 @@
 
 const OFFSCREEN_PATH = 'offscreen.html';
 
+const SETTINGS_VERSION = 3;
+
 const DEFAULT_SETTINGS = {
+  settingsVersion: SETTINGS_VERSION,
   model: 'deepfilternet3',
   sideCutEnabled: true,
-  attenuationLimit: 28, // Provisional starting point pending Gate 1 18/28/40/100 dB sweep
-  postFilterBeta: 0.02,
+  smoothTransitionsEnabled: true,
+  attenuationLimit: 32,
+  postFilterBeta: 0.015,
   levelerEnabled: true,
   dryBlendPct: 0,
+  customFastEnhancerMeta: null,
 };
 
 const DEFAULT_SESSION = {
@@ -20,6 +25,7 @@ const DEFAULT_SESSION = {
   bypass: false,
   tabId: null,
   runtimeLabel: 'Idle',
+  frameLength: 480,
   sampleRate: null,
   sampleRateMismatch: false,
   avgFrameMs: 0,
@@ -51,7 +57,17 @@ function broadcastSnapshot(snapshot) {
 }
 
 async function getSettings() {
-  return chrome.storage.local.get(DEFAULT_SETTINGS);
+  const stored = await chrome.storage.local.get(null);
+  if (stored.settingsVersion !== SETTINGS_VERSION) {
+    const migrated = {
+      ...DEFAULT_SETTINGS,
+      customFastEnhancerMeta: stored.customFastEnhancerMeta ?? null,
+      settingsVersion: SETTINGS_VERSION,
+    };
+    await chrome.storage.local.set(migrated);
+    return migrated;
+  }
+  return { ...DEFAULT_SETTINGS, ...stored };
 }
 
 async function saveSettings(patch) {
@@ -135,20 +151,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await ensureOffscreenDocument();
         const settings = await getSettings();
 
+        const startingLabel =
+          settings.model === 'causal-mid-side-dsp'
+            ? 'Causal Stereo M/S DSP (0.00 MB)'
+            : settings.model === 'fastenhancer-l-48k'
+            ? 'Starting FastEnhancer-L 48k ONNX Worker...'
+            : 'Starting DeepFilterNet3 Worker WASM...';
+
         await updateSession({
           active: true,
           bypass: false,
           tabId: tab.id,
-          runtimeLabel:
-            settings.model === 'causal-mid-side-dsp'
-              ? 'Causal Stereo M/S DSP (0.00 MB)'
-              : 'Starting DeepFilterNet3 Worker WASM...',
+          runtimeLabel: startingLabel,
+          frameLength: settings.model === 'fastenhancer-l-48k' ? 200 : 480,
           avgFrameMs: 0,
           estimatedDeltaMs: 0,
           arrivalP50Ms: 0,
           arrivalP99Ms: 0,
           arrivalMaxMs: 0,
-          targetBufferFrames: 2,
+          targetBufferFrames: settings.model === 'fastenhancer-l-48k' ? 5 : 2,
           underrunCount: 0,
           levelerPhase: settings.levelerEnabled !== false ? 'learning' : 'off',
           levelerRefDb: null,
@@ -165,6 +186,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           bypass: false,
           model: settings.model,
           sideCutEnabled: settings.sideCutEnabled,
+          smoothTransitionsEnabled: settings.smoothTransitionsEnabled,
           attenuationLimit: settings.attenuationLimit,
           postFilterBeta: settings.postFilterBeta,
           levelerEnabled: settings.levelerEnabled,
@@ -213,6 +235,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       } else if (msg.type === 'SET_CONFIG') {
         const patch = {};
         if (typeof msg.sideCutEnabled === 'boolean') patch.sideCutEnabled = msg.sideCutEnabled;
+        if (typeof msg.smoothTransitionsEnabled === 'boolean') {
+          patch.smoothTransitionsEnabled = msg.smoothTransitionsEnabled;
+        }
         if (typeof msg.attenuationLimit === 'number') patch.attenuationLimit = msg.attenuationLimit;
         if (typeof msg.postFilterBeta === 'number') patch.postFilterBeta = msg.postFilterBeta;
         if (typeof msg.levelerEnabled === 'boolean') patch.levelerEnabled = msg.levelerEnabled;
@@ -232,6 +257,48 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           // Not active yet
         }
         sendResponse({ ok: true });
+      } else if (msg.type === 'RESET_SMOOTH_DEFAULTS') {
+        const cur = await getSettings();
+        const resetPatch = {
+          ...DEFAULT_SETTINGS,
+          customFastEnhancerMeta: cur.customFastEnhancerMeta ?? null,
+          settingsVersion: SETTINGS_VERSION,
+        };
+        await chrome.storage.local.set(resetPatch);
+        if (telemetryPorts.size > 0) {
+          broadcastSnapshot(await getFullSnapshot());
+        }
+        try {
+          await chrome.runtime.sendMessage({
+            type: 'OFFSCREEN_MODEL',
+            model: resetPatch.model,
+          });
+          await chrome.runtime.sendMessage({
+            type: 'OFFSCREEN_CONFIG',
+            sideCutEnabled: resetPatch.sideCutEnabled,
+            smoothTransitionsEnabled: resetPatch.smoothTransitionsEnabled,
+            attenuationLimit: resetPatch.attenuationLimit,
+            postFilterBeta: resetPatch.postFilterBeta,
+            levelerEnabled: resetPatch.levelerEnabled,
+            dryBlendPct: resetPatch.dryBlendPct,
+          });
+        } catch {
+          // Not active yet
+        }
+        sendResponse({ ok: true });
+      } else if (msg.type === 'RELOAD_MODEL_WEIGHTS') {
+        if ('customFastEnhancerMeta' in msg) {
+          await saveSettings({ customFastEnhancerMeta: msg.customFastEnhancerMeta || null });
+          if (telemetryPorts.size > 0) {
+            broadcastSnapshot(await getFullSnapshot());
+          }
+        }
+        try {
+          await chrome.runtime.sendMessage({ type: 'OFFSCREEN_RELOAD_WEIGHTS' });
+        } catch {
+          // Offscreen may not be running
+        }
+        sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_STATUS') {
         await updateSession({
           runtimeLabel: msg.runtimeLabel || 'Active',
@@ -242,6 +309,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
         await updateSession({
+          frameLength: msg.frameLength ?? 480,
           avgFrameMs: msg.avgFrameMs,
           estimatedDeltaMs: msg.estimatedDeltaMs,
           arrivalP50Ms: msg.arrivalP50Ms ?? 0,
