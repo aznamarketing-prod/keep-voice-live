@@ -37,7 +37,7 @@ jobs:
           npm run lint
           npm run build
 
-      - name: Validate extension JS syntax, MV3 manifest permissions, CSP, USER_MEDIA reason, and artifact SHA-256 hashes
+      - name: Validate Chrome Web Store MV3 manifest, offscreen reasons, commands, icons, JS syntax, and SHA-256 provenance
         run: |
           for f in extension/*.js; do
             node --check "$f"
@@ -47,6 +47,12 @@ jobs:
             const crypto = require("crypto");
             const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
             if (m.manifest_version !== 3) throw new Error("Must be MV3");
+            if (!m.minimum_chrome_version || Number(m.minimum_chrome_version) < 116) {
+              throw new Error("minimum_chrome_version must be >= 116");
+            }
+            if (!m.homepage_url || !m.homepage_url.startsWith("https://")) {
+              throw new Error("homepage_url must be a valid https URL");
+            }
             const allowed = new Set(["activeTab", "tabCapture", "offscreen", "storage"]);
             for (const p of m.permissions || []) {
               if (!allowed.has(p)) throw new Error("Forbidden permission: " + p);
@@ -54,53 +60,77 @@ jobs:
             if (m.host_permissions && m.host_permissions.length > 0) {
               throw new Error("host_permissions must not be present");
             }
+            if (m.cross_origin_embedder_policy || m.cross_origin_opener_policy) {
+              throw new Error("Unused COOP/COEP headers must not be present in manifest.json");
+            }
             const csp = m.content_security_policy?.extension_pages || "";
             if (!csp.includes("wasm-unsafe-eval")) {
               throw new Error("extension_pages CSP must include wasm-unsafe-eval for offline WASM");
+            }
+            if (!m.commands || !m.commands["toggle-filtering"]) {
+              throw new Error("commands.toggle-filtering keyboard shortcut is required");
+            }
+            for (const sz of ["16", "32", "48", "128"]) {
+              const iconPath = m.icons?.[sz];
+              const actionIconPath = m.action?.default_icon?.[sz];
+              if (!iconPath || !fs.existsSync("extension/" + iconPath)) {
+                throw new Error("Missing manifest icon for size " + sz);
+              }
+              if (!actionIconPath || !fs.existsSync("extension/" + actionIconPath)) {
+                throw new Error("Missing action.default_icon for size " + sz);
+              }
             }
             const bg = fs.readFileSync("extension/background.js", "utf8");
             if (bg.includes("AUDIO_PLAYBACK")) {
               throw new Error("AUDIO_PLAYBACK offscreen reason is forbidden");
             }
-            if (!bg.includes("USER_MEDIA")) {
-              throw new Error("USER_MEDIA offscreen reason is required");
+            if (!bg.includes("USER_MEDIA") || !bg.includes("WORKERS")) {
+              throw new Error("USER_MEDIA and WORKERS offscreen reasons are required");
+            }
+            if (!bg.includes("chrome.commands.onCommand")) {
+              throw new Error("chrome.commands.onCommand listener is required");
+            }
+            const off = fs.readFileSync("extension/offscreen.js", "utf8");
+            if (!off.includes("kvl-worklet.js")) {
+              throw new Error("kvl-worklet.js fallback path must remain wired in offscreen.js");
             }
             const notices = fs.readFileSync("THIRD_PARTY_NOTICES.md", "utf8");
-            const expectedFiles = [
-              "public/models/df_bg.wasm",
-              "public/models/fastenhancer_l_48k.onnx",
-              "public/models/gtcrn_simple.onnx",
-              "public/ort/ort-wasm-simd-threaded.wasm",
-              "public/ort/ort-wasm-simd-threaded.mjs",
-            ];
-            for (const file of expectedFiles) {
-              const hash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-              if (!notices.includes(hash)) {
-                throw new Error(`SHA-256 mismatch for ${file}: ${hash} not found in THIRD_PARTY_NOTICES.md`);
-              }
+            const dfHash = crypto.createHash("sha256").update(fs.readFileSync("public/models/df_bg.wasm")).digest("hex");
+            if (!notices.includes(dfHash)) {
+              throw new Error(`SHA-256 mismatch for public/models/df_bg.wasm: ${dfHash} not found in THIRD_PARTY_NOTICES.md`);
             }
-            console.log("Extension JS syntax, MV3 manifest/CSP/USER_MEDIA, and SHA-256 provenance checks passed.");
+            console.log("CWS MV3 manifest, COOP/COEP hygiene, offscreen USER_MEDIA+WORKERS, commands, icons, fallback wiring, and DeepFilterNet3 SHA-256 checks passed.");
           '
 
-      - name: Package unpacked MV3 extension ZIP with offline DeepFilterNet3 WASM, Gate-0 assets, and GPLv3 notices
+      - name: Stage lean Chrome Web Store MV3 folder (DeepFilterNet3 WASM only, zero ONNX/ORT)
         run: |
-          mkdir -p dist-extension/models dist-extension/ort
+          rm -rf dist-extension
+          mkdir -p dist-extension/models
           cp -r extension/* dist-extension/
           cp LICENSE dist-extension/LICENSE
           cp THIRD_PARTY_NOTICES.md dist-extension/THIRD_PARTY_NOTICES.md
           cp public/models/df_bg.wasm dist-extension/models/df_bg.wasm
-          cp public/models/fastenhancer_l_48k.onnx dist-extension/models/fastenhancer_l_48k.onnx
-          cp public/models/gtcrn_simple.onnx dist-extension/models/gtcrn_simple.onnx
-          cp public/ort/ort-wasm-simd-threaded.mjs dist-extension/ort/ort-wasm-simd-threaded.mjs
-          cp public/ort/ort-wasm-simd-threaded.wasm dist-extension/ort/ort-wasm-simd-threaded.wasm
-          ls -lh dist-extension/models/ dist-extension/ort/
+          if find dist-extension -iname '*.onnx' -o -name 'ort' | grep -q .; then
+            echo "ERROR: Unused ONNX or ORT files must not be included in the Chrome Web Store ZIP."
+            exit 1
+          fi
+          ls -lh dist-extension/ dist-extension/models/ dist-extension/icons/
+          test -s dist-extension/manifest.json
           test -s dist-extension/models/df_bg.wasm
+          test -s dist-extension/icons/icon-128.png
+          test -s dist-extension/LICENSE
           test -s dist-extension/THIRD_PARTY_NOTICES.md
-          cd dist-extension && zip -r ../keep-voice-live-mv3-spike.zip .
 
-      - name: Upload downloadable unpacked extension artifact
+      - name: Upload ready-to-submit Chrome Web Store MV3 ZIP (manifest.json at ZIP root)
         uses: actions/upload-artifact@v4
         with:
-          name: keep-voice-live-mv3-spike
-          path: keep-voice-live-mv3-spike.zip
+          name: keep-voice-live-chrome-web-store
+          path: dist-extension/
+          retention-days: 30
+
+      - name: Upload Chrome Web Store visual assets (1280x800 screenshots, 440x280 promo tile, 128x128 icon)
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-voice-live-store-assets
+          path: store-assets/
           retention-days: 30
