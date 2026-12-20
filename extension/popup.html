@@ -3,24 +3,82 @@
   <head>
     <meta charset="UTF-8" />
     <title>Keep Voice Live</title>
+    <link rel="icon" type="image/png" href="icons/icon-32.png" />
     <style>
       body {
-        width: 320px;
+        width: 300px;
         margin: 0;
         padding: 14px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f8fafc;
         color: #0f172a;
       }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 4px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .brand-logo {
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        flex-shrink: 0;
+        display: block;
+      }
       h1 {
-        font-size: 14px;
-        margin: 0 0 2px 0;
+        font-size: 15px;
+        margin: 0;
         font-weight: 700;
+      }
+      .badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 5px;
+        background: #e2e8f0;
+        color: #475569;
+      }
+      .badge.on {
+        background: #dcfce7;
+        color: #166534;
+      }
+      .badge.bypass {
+        background: #fef3c7;
+        color: #92400e;
       }
       p.sub {
         font-size: 11px;
-        color: #475569;
-        margin: 0 0 10px 0;
+        color: #64748b;
+        margin: 0 0 12px 0;
+      }
+      .status-card {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+        font-size: 12px;
+        color: #334155;
+      }
+      .tab-name {
+        font-weight: 600;
+        color: #0f172a;
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .notice {
+        margin-top: 6px;
+        font-size: 11px;
+        color: #b45309;
+        font-weight: 600;
       }
       .row {
         display: flex;
@@ -29,10 +87,10 @@
       }
       button {
         flex: 1;
-        padding: 7px 10px;
+        padding: 9px 10px;
         font-size: 12px;
         font-weight: 600;
-        border-radius: 6px;
+        border-radius: 7px;
         border: 1px solid #cbd5e1;
         background: #ffffff;
         color: #0f172a;
@@ -43,165 +101,156 @@
         border-color: #2563eb;
         color: #ffffff;
       }
+      button.danger {
+        background: #ffffff;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
       button.active-bypass {
         background: #fef3c7;
         border-color: #f59e0b;
         color: #92400e;
       }
-      button.preset {
-        padding: 4px 6px;
-        font-size: 11px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      }
-      button.preset.selected {
-        background: #0f172a;
-        border-color: #0f172a;
-        color: #ffffff;
-      }
       button:disabled {
         opacity: 0.45;
         cursor: default;
       }
-      select {
-        width: 100%;
-        padding: 7px 8px;
-        font-size: 12px;
-        border-radius: 6px;
-        border: 1px solid #cbd5e1;
-        background: #ffffff;
-        margin-bottom: 10px;
-      }
-      .panel {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: 6px;
-        padding: 9px 10px;
-        margin-bottom: 10px;
-      }
-      .ctrl-head {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        font-size: 11px;
-        font-weight: 600;
-        color: #334155;
-        margin-bottom: 4px;
-      }
-      .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-variant-numeric: tabular-nums;
-      }
-      input[type="range"] {
-        width: 100%;
-        margin: 2px 0 6px 0;
-      }
-      .toggle-row {
+      .toggle-card {
         display: flex;
         align-items: flex-start;
-        gap: 7px;
-        font-size: 11px;
-        color: #334155;
-        padding-top: 6px;
-        border-top: 1px solid #f1f5f9;
-      }
-      .hint {
-        font-size: 10px;
-        color: #64748b;
-        margin-top: 2px;
-      }
-      .metrics {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-variant-numeric: tabular-nums;
-        font-size: 11px;
+        gap: 8px;
         background: #ffffff;
         border: 1px solid #e2e8f0;
-        border-radius: 6px;
-        padding: 8px 10px;
-        line-height: 1.55;
+        border-radius: 8px;
+        padding: 9px 10px;
+        font-size: 12px;
+        color: #0f172a;
+        cursor: pointer;
       }
-      .warn {
-        color: #b45309;
-        font-weight: 600;
+      .hint {
+        font-size: 11px;
+        color: #64748b;
+        margin-top: 2px;
+        line-height: 1.35;
       }
       .err {
         margin-top: 8px;
         font-size: 11px;
         color: #be123c;
       }
+      .footer {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid #e2e8f0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #64748b;
+      }
+      .footer kbd {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        background: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        border-radius: 4px;
+        padding: 1px 4px;
+        color: #334155;
+      }
+      .footer a {
+        color: #2563eb;
+        text-decoration: none;
+        font-weight: 500;
+      }
+      .footer a:hover {
+        text-decoration: underline;
+      }
+      .kofi-btn {
+        margin-top: 8px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        border-radius: 7px;
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        text-decoration: none;
+        transition: background-color 0.15s ease, border-color 0.15s ease;
+      }
+      .kofi-btn:hover {
+        background: #fff1f2;
+        border-color: #fda4af;
+        color: #be123c;
+      }
+      .kofi-icon {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+        color: #e11d48;
+      }
     </style>
   </head>
   <body>
-    <h1>Keep Voice Live</h1>
-    <p class="sub">100% local MV3 spike · Worker WASM · zero cloud</p>
-
-    <select id="modelSelect" aria-label="Live Extension Engine">
-      <option value="deepfilternet3">DeepFilterNet3 (Real 48 kHz Worker WASM)</option>
-      <option value="causal-mid-side-dsp">Causal Stereo M/S DSP (0.00 MB Baseline)</option>
-    </select>
-
-    <div class="panel" id="dfControls">
-      <div class="ctrl-head">
-        <span>Attenuation Limit (Gate 1 Sweep)</span>
-        <span class="mono" id="attenVal">28 dB</span>
+    <div class="header">
+      <div class="brand">
+        <img class="brand-logo" src="icons/icon-48.png" alt="Keep Voice Live logo" />
+        <h1>Keep Voice Live</h1>
       </div>
-      <div class="row" style="margin-bottom: 5px;">
-        <button type="button" class="preset" data-atten="18">18 dB</button>
-        <button type="button" class="preset" data-atten="28">28 dB</button>
-        <button type="button" class="preset" data-atten="40">40 dB</button>
-        <button type="button" class="preset" data-atten="100">100 dB</button>
-      </div>
-      <input id="attenSlider" type="range" min="10" max="100" step="2" value="28" />
+      <span id="statusBadge" class="badge">OFF</span>
+    </div>
+    <p class="sub">100% local speech clarity · zero cloud</p>
 
-      <div class="ctrl-head">
-        <span>Post-Filter Beta</span>
-        <span class="mono" id="betaVal">0.02</span>
-      </div>
-      <input id="betaSlider" type="range" min="0" max="0.05" step="0.005" value="0.02" />
-
-      <div class="ctrl-head">
-        <span>Dry Mid Blend (Fast-Dip Smoothing)</span>
-        <span class="mono" id="dryBlendVal">0%</span>
-      </div>
-      <input id="dryBlendSlider" type="range" min="0" max="25" step="5" value="0" />
-
-      <label class="toggle-row">
-        <input id="levelerToggle" type="checkbox" checked />
-        <div>
-          <strong>Speech Auto-Leveler (+6 dB max)</strong>
-          <div class="hint">Learns video's natural voice in ~2.5s, glides slowly on speech, auto re-learns on video shift.</div>
-        </div>
-      </label>
-
-      <label class="toggle-row" style="margin-top: 6px;">
-        <input id="sideCutToggle" type="checkbox" checked />
-        <div>
-          <strong>Stereo Side-Cut Pre-Filter</strong>
-          <div class="hint">Reduces wide-panned music before DF3. Turn OFF for stereo interviews or room recordings.</div>
-        </div>
-      </label>
+    <div class="status-card" id="statusCard" style="display: none;">
+      <div id="statusLabel">Filtering audio on:</div>
+      <div class="tab-name" id="tabName">—</div>
+      <div class="notice" id="noticeBox" style="display: none;"></div>
     </div>
 
     <div class="row">
-      <button id="toggleBtn" class="primary" type="button">Turn ON</button>
-      <button id="bypassBtn" type="button" disabled>A/B Bypass: OFF</button>
+      <button id="primaryBtn" class="primary" type="button">Turn ON</button>
+      <button id="offBtn" class="danger" type="button" style="display: none;">Turn OFF</button>
     </div>
 
-    <div class="row">
-      <button id="restoreBtn" type="button" disabled>Restore Original Audio</button>
+    <div class="row" id="bypassRow" style="display: none;">
+      <button id="bypassBtn" type="button">Bypass: OFF (Hear Filtered)</button>
     </div>
 
-    <div class="metrics" id="metricsBox">
-      State: Idle<br />
-      Runtime: —<br />
-      Sample Rate: —<br />
-      Est. Delay: —<br />
-      Arrival p50/p99/max: —<br />
-      Buffer / Underruns: —<br />
-      Leveler: —<br />
-      Stall Watchdog: Ready<br />
-      Input Signal: —
-    </div>
+    <label class="toggle-card">
+      <input id="sideCutToggle" type="checkbox" checked />
+      <div>
+        <strong>Music Side-Cut</strong>
+        <div class="hint">Extra reduction for wide stereo background music. Turn off for stereo interviews.</div>
+      </div>
+    </label>
+
     <div class="err" id="errBox"></div>
+
+    <a
+      class="kofi-btn"
+      href="https://ko-fi.com/aznamarketing"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <svg class="kofi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+        <line x1="6" y1="2" x2="6" y2="4" />
+        <line x1="10" y1="2" x2="10" y2="4" />
+        <line x1="14" y1="2" x2="14" y2="4" />
+      </svg>
+      <span>Support Keep Voice Live on Ko-fi</span>
+    </a>
+
+    <div class="footer">
+      <span>Fullscreen: <kbd>Alt+Shift+V</kbd></span>
+      <a href="options.html" target="_blank" rel="noopener noreferrer">Privacy &amp; Licenses</a>
+    </div>
 
     <script src="popup.js"></script>
   </body>
