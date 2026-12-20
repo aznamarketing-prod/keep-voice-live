@@ -8,6 +8,7 @@
     "dev": "vite --port 3000 --host 0.0.0.0",
     "prebuild": "node scripts/sync-wasm.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:firefox": "node scripts/build-firefox-amo.mjs",
     "lint": "tsc --noEmit",
     "preview": "vite preview --port 3000 --host 0.0.0.0"
   },

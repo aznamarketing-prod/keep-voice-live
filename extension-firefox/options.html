@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Keep Voice Live — Privacy, Shortcuts &amp; Open-Source Licenses</title>
+    <link rel="icon" type="image/png" href="icons/icon-32.png" />
+    <style>
+      body {
+        max-width: 640px;
+        margin: 36px auto;
+        padding: 0 20px 40px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+        line-height: 1.55;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 6px;
+      }
+      .brand-logo {
+        width: 32px;
+        height: 32px;
+        border-radius: 7px;
+        display: block;
+        flex-shrink: 0;
+      }
+      h1 {
+        font-size: 19px;
+        font-weight: 700;
+        margin: 0;
+        letter-spacing: -0.01em;
+      }
+      .lead {
+        font-size: 13px;
+        color: #475569;
+        margin: 0 0 22px 0;
+      }
+      section {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin-bottom: 14px;
+      }
+      h2 {
+        font-size: 14px;
+        font-weight: 700;
+        margin: 0 0 8px 0;
+        color: #0f172a;
+      }
+      p {
+        font-size: 13px;
+        color: #334155;
+        margin: 0 0 10px 0;
+      }
+      p:last-child {
+        margin-bottom: 0;
+      }
+      ul {
+        margin: 6px 0 0 0;
+        padding-left: 18px;
+        font-size: 13px;
+        color: #334155;
+      }
+      li {
+        margin-bottom: 6px;
+      }
+      li:last-child {
+        margin-bottom: 0;
+      }
+      code,
+      kbd {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+        font-size: 11.5px;
+        background: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        border-radius: 4px;
+        padding: 1px 5px;
+        color: #0f172a;
+      }
+      .hash {
+        word-break: break-all;
+        font-size: 11px;
+      }
+      a {
+        color: #2563eb;
+        text-decoration: none;
+        font-weight: 500;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .muted {
+        font-size: 12px;
+        color: #64748b;
+      }
+      .kofi-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 8px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        border-radius: 7px;
+        border: 1px solid #fda4af;
+        background: #fff1f2;
+        color: #be123c;
+        text-decoration: none;
+      }
+      .kofi-btn:hover {
+        background: #ffe4e6;
+        text-decoration: none;
+      }
+      .kofi-icon {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <img class="brand-logo" src="icons/icon-48.png" alt="Keep Voice Live logo" />
+        <h1>Keep Voice Live</h1>
+      </div>
+      <p class="lead">
+        100% local, zero-cloud real-time noise and background music reduction for clearer speech in Firefox (Desktop 140+).
+      </p>
+    </header>
+
+    <section>
+      <h2>How Filtering Works in Firefox &amp; Keyboard Shortcut</h2>
+      <p>
+        Click <strong>Turn ON</strong> (or press <kbd>Alt+Shift+V</kbd> / <kbd>Option+Shift+V</kbd> on macOS)
+        on any video or audio tab. If the page has one player, Keep Voice Live connects automatically. If a page
+        has multiple players, a teal highlight overlay lets you click the exact player you want to filter (press
+        <kbd>Esc</kbd> to cancel).
+      </p>
+      <p class="muted">
+        To preserve strict privacy without requesting all-website permissions, Keep Voice Live only accesses the
+        top-level page and same-origin frames when you invoke it. For embedded third-party players, open the video
+        in its own tab. Cross-origin media servers that prohibit Web Audio capture are detected before hooking so
+        original audio is never muted.
+      </p>
+    </section>
+
+    <section>
+      <h2>Privacy &amp; Zero Data Collection</h2>
+      <ul>
+        <li>
+          <strong>100% Local Audio Processing:</strong> Media audio is routed locally to the extension's private
+          background page and processed strictly inside your browser's memory using an <code>AudioWorklet</code>
+          and a single-threaded DeepFilterNet3 WebAssembly worker. Audio is never recorded, saved to disk, or sent
+          to any server.
+        </li>
+        <li>
+          <strong>Declared Zero Data Collection:</strong> This add-on declares
+          <code>data_collection_permissions: ["none"]</code>. Zero accounts, browsing history, URLs, cookies, or
+          analytics are collected.
+        </li>
+        <li>
+          <strong>Minimal Saved Preference:</strong> Only your <strong>Music Side-Cut</strong> toggle is saved
+          locally in <code>storage.local</code>, and the active tab title is held temporarily in ephemeral session
+          memory while filtering is active.
+        </li>
+      </ul>
+      <p style="margin-top: 12px;">
+        Full Privacy Policy:
+        <a href="https://keep-voice.com/privacy" target="_blank" rel="noopener noreferrer"
+          >https://keep-voice.com/privacy</a
+        >
+        &middot; Support:
+        <a href="mailto:support@keep-voice.com">support@keep-voice.com</a>
+      </p>
+    </section>
+
+    <section>
+      <h2>Why Each Permission Is Requested</h2>
+      <ul>
+        <li>
+          <code>activeTab</code> — Grants temporary, user-invoked access strictly to the current tab when you click
+          <strong>Turn ON</strong> or press <kbd>Alt+Shift+V</kbd>. Zero persistent host permissions are requested.
+        </li>
+        <li>
+          <code>scripting</code> — Injects the lightweight active-tab player bridge and Point-and-Pick overlay on
+          demand when you activate filtering.
+        </li>
+        <li>
+          <code>storage</code> — Stores only your local Music Side-Cut setting (<code>storage.local</code>) and
+          ephemeral popup state (<code>storage.session</code>).
+        </li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Open-Source Licenses &amp; Provenance</h2>
+      <p>
+        <strong>Keep Voice Live</strong> is free open-source software licensed under the
+        <strong>GNU General Public License v3.0 or later (GPL-3.0-or-later)</strong>. Source code and build
+        instructions are published at
+        <a
+          href="https://github.com/aznamarketing-prod/keep-voice-live"
+          target="_blank"
+          rel="noopener noreferrer"
+          >github.com/aznamarketing-prod/keep-voice-live</a
+        >.
+      </p>
+      <p>
+        <strong>DeepFilterNet3 WebAssembly (<code>models/df_bg.wasm</code>):</strong> Upstream Rust
+        <code>libDF</code> by Hendrik Schröter (<code>Rikorose/DeepFilterNet</code>) and browser SIMD build
+        (<code>@lofcz/deepfilternet-web@0.1.0</code>), dual-licensed under
+        <strong>MIT OR Apache-2.0</strong>.
+      </p>
+      <p class="muted">
+        SHA-256: <code class="hash">596034b83a03b546f33daa14b791bcdb59655cb3a07053ac39ddb0ba42c52fa4</code>
+      </p>
+      <p class="muted">
+        Note on v1 upstream model provenance: DeepFilterNet3 code and checkpoints are published under MIT OR
+        Apache-2.0. Full upstream training-dataset licensing review (including PTDB-TUG oversampling noted in
+        the DeepFilterNet3 paper) remains transparently documented in <code>THIRD_PARTY_NOTICES.md</code> for
+        this free v1 release.
+      </p>
+    </section>
+
+    <section>
+      <h2>Support Free Open-Source Development</h2>
+      <p>
+        Keep Voice Live is 100% free, local, and ad-free. If it helps make your videos, lectures, or calls
+        easier to hear, voluntary contributions help fund ongoing maintenance and testing.
+      </p>
+      <p>
+        <a
+          class="kofi-btn"
+          href="https://ko-fi.com/aznamarketing"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <svg class="kofi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+            <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+            <line x1="6" y1="2" x2="6" y2="4" />
+            <line x1="10" y1="2" x2="10" y2="4" />
+            <line x1="14" y1="2" x2="14" y2="4" />
+          </svg>
+          <span>Contribute on Ko-fi</span>
+        </a>
+      </p>
+    </section>
+  </body>
+</html>
