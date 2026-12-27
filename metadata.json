@@ -1,5 +1,5 @@
 {
   "name": "Keep Voice Live",
-  "description": "100% local, zero-cloud Gate 1 A/B listening harness and MV3 extension spike for real-time speech enhancement over background music and noise.",
+  "description": "100% local, zero-cloud MV3 browser extension (v1.1.0) and A/B audio harness combining <40 ms DeepFilterNet3 voice enhancement with T=128 Spleeter ONNX music separation.",
   "requestFramePermissions": []
 }

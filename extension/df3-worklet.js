@@ -1,55 +1,74 @@
-// Keep Voice Live — Adaptive Jitter-Buffered AudioWorkletProcessor + Speech-Gated Leveler
+// Keep Voice Live v1.1.0 — Hybrid Two-Tier AudioWorkletProcessor + Speech-Gated Stereo Leveler
 // GPL-3.0-or-later · Zero SharedArrayBuffer · Zero per-frame heap allocations
 //
-// Features:
-// - Pooled transferable 480-sample buffers (POOL_SIZE = 10) over MessageChannel
-// - Adaptive 2-to-4 frame jitter buffer (20 ms start, 40 ms cap) driven by live arrival-gap telemetry (p50/p99/max)
-// - Smooth underrun concealment (128-sample decay + 96-sample / 2.0 ms raised-cosine recovery crossfade)
-// - Optional gentler causal 256-pt STFT Stereo Side-Cut pre-stage (floor 0.22, slope 1.6)
-// - Optional time-aligned Dry Mid Blend (0-25%) for fast beat-level ducking mitigation
-// - Speech-Gated Adaptive Volume Leveler (DF3 preservation-ratio + 300-3400 Hz band gate,
-//   2.5s natural-voice reference learner, >4.5 dB / 3s YouTube-autoplay re-learner,
-//   slow glide [-9, +6 dB] cap, soft-knee peak limiter at -1.5 dBFS)
-// - Processing-stall watchdog (Worker heartbeat >200 ms, sustained underruns, NaN/Inf)
-//   strictly separated from informational DRM / input-silence indicator.
+// Architecture:
+// - Tier 1 ("tier1-df3", <40 ms Live / Zero-Lag Mode):
+//   * Stage 1: 1024-pt FFT / 256-hop (46.875 Hz/bin @ 48 kHz, 75% overlap) Periodic Sqrt-Hann
+//     Causal Stereo Side-Cut (0.5 COLA scale, 180-4000 Hz vocal-formant protection, 5-tap spectral smoothing,
+//     asymmetric attack=0.12 / release=0.05). Introduces exact 896-sample (1024 - 128) framing+OLA delay.
+//   * Stage 2 & 3: Pooled 480-sample transferable buffers to DeepFilterNet3 WASM Worker (20 dB cap, PF 0.0)
+//     with adaptive 2-to-4 frame jitter ring and 192-sample raised-cosine underrun recovery.
+//   * Stage 4 (Tier 1): Exact 896-sample phase-aligned 10% dry Mid blend (0 comb filtering) + loud-music
+//     speech-gated leveler + -4.5 dB smooth pause dip + soft-knee peak limiter (-1.5 dBFS).
+// - Tier 2 ("tier2-spleeter", ~740 ms Heavy Music Separation Mode):
+//   * Streams interleaved 48 kHz stereo 480-frame (960-float) pooled buffers to dedicated Spleeter ONNX Worker
+//     (T=128 Dual-Stem INT8 Wiener mask + >11 kHz gated vocal air).
+//   * Preserves true 2-channel stereo L/R through Stage 4 via linked stereo leveler/limiter gain with 0% dry
+//     music bleed, crossfading click-free (1920 samples = 40 ms raised cosine) from/to Tier 1.
 "use strict";
 
 (() => {
-  const STFT_N = 256;
-  const STFT_HOP = 128; // Matches Web Audio 128-sample render quantum
-  const STFT_BINS = STFT_N / 2 + 1;
-  const POOL_SIZE = 10;
+  const STFT_N = 1024;
+  const STFT_HOP = 256; // 2 x 128-sample Web Audio render quanta (75% overlap, 5.33 ms @ 48 kHz)
+  const QUANTUM_LEN = 128;
+  const SIDE_CUT_ALGO_DELAY = STFT_N - QUANTUM_LEN; // Exact 896 samples OLA latency relative to 128-sample quantum
+  const STFT_BINS = STFT_N / 2 + 1; // 513 bins (46.875 Hz/bin @ 48 kHz)
 
-  const MIN_BUFFER_FRAMES = 2; // 20 ms initial prebuffer
-  const MAX_BUFFER_FRAMES = 4; // 40 ms hard cap to respect Gate 2 (<= 80 ms / < 100 ms clap test)
-  const CROSSFADE_SAMPLES = 96; // 2.0 ms raised-cosine ramp @ 48 kHz (64-128 range; confirm by ear)
+  const DF3_POOL_SIZE = 16;
+  const SPLEETER_FRAME_SAMPLES = 480; // 480 stereo frames (10 ms @ 48 kHz) = 960 interleaved floats
+  const SPLEETER_POOL_SIZE = 96; // Covers >960 ms in-flight window comfortably
+  const SPLEETER_RING_FRAMES = 65536; // ~1.365 s stereo ring capacity @ 48 kHz
+
+  const CROSSFADE_SAMPLES = 192; // 4.0 ms raised-cosine ramp @ 48 kHz for jitter trim/underrun recovery
+  const TIER_CROSSFADE_SAMPLES = 1920; // 40.0 ms raised-cosine stereo crossfade between Tier 1 and Tier 2
   const GAP_RING_SIZE = 200;
-  const META_RING_SIZE = 16;
+  const META_RING_SIZE = 128;
 
-  // Periodic sine window (perfect COLA at 50% overlap: sin^2(x) + sin^2(x + pi/2) === 1.0)
-  const SINE_WIN = new Float32Array(STFT_N);
+  // Periodic sqrt-Hann window for 75% overlap (N=1024, HOP=256):
+  // sum_{m=0..3} w[n + 256*m]^2 === sum_{m=0..3} hann[n + 256*m] === 2.0 identically -> 0.5 synthesis scale
+  const SQRT_HANN_1024 = new Float32Array(STFT_N);
+  const SYNTH_SQRT_HANN_1024 = new Float32Array(STFT_N);
   for (let i = 0; i < STFT_N; i++) {
-    SINE_WIN[i] = Math.sin((Math.PI * (i + 0.5)) / STFT_N);
+    const hann = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / STFT_N));
+    const w = Math.sqrt(Math.max(0, hann));
+    SQRT_HANN_1024[i] = w;
+    SYNTH_SQRT_HANN_1024[i] = 0.5 * w;
   }
 
-  // Precomputed 96-sample raised-cosine recovery ramp
+  // Precomputed 192-sample raised-cosine recovery ramp
   const COS_RAMP = new Float32Array(CROSSFADE_SAMPLES);
   for (let i = 0; i < CROSSFADE_SAMPLES; i++) {
     COS_RAMP[i] = 0.5 * (1.0 - Math.cos((Math.PI * (i + 1)) / CROSSFADE_SAMPLES));
   }
 
-  // Precomputed bit-reversal table for zero-allocation 256-pt radix-2 FFT
-  const BIT_REV = new Uint16Array(STFT_N);
+  // Precomputed 1920-sample (40 ms) raised-cosine tier crossfade ramp
+  const TIER_RAMP = new Float32Array(TIER_CROSSFADE_SAMPLES);
+  for (let i = 0; i < TIER_CROSSFADE_SAMPLES; i++) {
+    TIER_RAMP[i] = 0.5 * (1.0 - Math.cos((Math.PI * (i + 1)) / TIER_CROSSFADE_SAMPLES));
+  }
+
+  // Precomputed bit-reversal & twiddle tables for zero-allocation 1024-pt radix-2 FFT
+  const BIT_REV_1024 = new Uint16Array(STFT_N);
   for (let i = 1, j = 0; i < STFT_N; i++) {
     let bit = STFT_N >> 1;
     for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
-    BIT_REV[i] = j;
+    BIT_REV_1024[i] = j;
   }
 
-  function fft256(re, im, inverse) {
+  function fft1024(re, im, inverse) {
     for (let i = 0; i < STFT_N; i++) {
-      const j = BIT_REV[i];
+      const j = BIT_REV_1024[i];
       if (i < j) {
         const tr = re[i];
         re[i] = re[j];
@@ -125,38 +144,77 @@
     constructor(options) {
       super();
       const opts = options?.processorOptions || {};
+      const sr = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
+      this.sr = sr;
       this.frameLength = opts.frameLength || 480;
+      this.modelLookaheadSamples =
+        typeof opts.modelLookaheadSamples === "number"
+          ? opts.modelLookaheadSamples
+          : this.frameLength * 3;
+      this.runtimeLabel = opts.runtimeLabel || "DeepFilterNet3 Worker WASM (48 kHz)";
+      this.minBufferFrames = Math.max(2, Math.round((0.02 * 48000) / this.frameLength));
+      this.maxBufferFrames = Math.max(4, Math.round((0.04 * 48000) / this.frameLength));
+      this.trimHeadroomFrames = Math.max(2, Math.ceil(this.minBufferFrames * 0.6));
+      this.shrinkP99ThresholdMs = Math.max(7.0, (this.frameLength / 48000) * 1000 * 1.4);
+
       this.bypass = Boolean(opts.bypass);
       this.sideCutEnabled = opts.sideCutEnabled !== false;
       this.levelerEnabled = opts.levelerEnabled !== false;
-      this.dryBlendMix = Math.max(0, Math.min(0.25, (Number(opts.dryBlendPct) || 0) / 100));
+      this.smoothTransitionsEnabled = opts.smoothTransitionsEnabled !== false;
+      this.tier1DryBlendMix = Math.max(0, Math.min(0.25, (Number(opts.dryBlendPct) ?? 10) / 100));
+      this.wetTransitionGainDb = 0;
+      this.currentDryMix = this.tier1DryBlendMix;
+
+      // Tier 1 Worker port
       this.workerPort = null;
       this.workerReady = false;
 
-      // Pre-allocated pool of transferable 480-sample ArrayBuffers
+      // Tier 2 Spleeter ONNX Worker port & tier crossfade state
+      this.spleeterPort = null;
+      this.spleeterReady = false;
+      this.desiredTier = opts.desiredTier === "tier2-spleeter" ? "tier2-spleeter" : "tier1-df3";
+      this.activeTier = "tier1-df3";
+      this.tierMix = 0; // 0.0 = 100% Tier 1, 1.0 = 100% Tier 2
+      this.tierFadeDir = 0; // +1 fading to Tier 2, -1 fading to Tier 1, 0 steady
+      this.tierFadeIdx = TIER_CROSSFADE_SAMPLES;
+
+      // Pre-allocated pool of transferable Tier 1 frame-sized ArrayBuffers
       this.freePool = [];
-      for (let i = 0; i < POOL_SIZE; i++) {
+      for (let i = 0; i < DF3_POOL_SIZE; i++) {
         this.freePool.push(new ArrayBuffer(this.frameLength * 4));
       }
 
-      // Causal 256-pt STFT Stereo Side-Cut state (gentler floor 0.22, slope 1.6)
-      this.prevMid = new Float32Array(STFT_HOP);
-      this.prevSide = new Float32Array(STFT_HOP);
-      this.prevOutTail = new Float32Array(STFT_HOP);
-      this.sideCutMono = new Float32Array(STFT_HOP);
+      // Pre-allocated pool of transferable Tier 2 interleaved stereo ArrayBuffers (480 frames x 2 ch)
+      this.spleeterFreePool = [];
+      for (let i = 0; i < SPLEETER_POOL_SIZE; i++) {
+        this.spleeterFreePool.push(new ArrayBuffer(SPLEETER_FRAME_SAMPLES * 2 * 4));
+      }
+
+      // Stage 1: Causal 1024-pt / 256-hop Sqrt-Hann Stereo Side-Cut state (exact 896-sample delay)
+      this.stftInMid = new Float32Array(STFT_N);
+      this.stftInSide = new Float32Array(STFT_N);
+      this.stftOla = new Float32Array(STFT_N);
+      this.stftOutFifo = new Float32Array(STFT_HOP);
+      this.stftPhase = 0; // 0 = first 128-sample quantum of hop, 1 = second 128-sample quantum of hop
+      this.sideCutMono = new Float32Array(QUANTUM_LEN);
+
       this.mRe = new Float32Array(STFT_N);
       this.mIm = new Float32Array(STFT_N);
       this.sRe = new Float32Array(STFT_N);
       this.sIm = new Float32Array(STFT_N);
+      this.rawBinGain = new Float32Array(STFT_BINS).fill(1.0);
       this.prevBinGain = new Float32Array(STFT_BINS).fill(1.0);
       this.binPenalty = new Float32Array(STFT_BINS);
+      this.binFloor = new Float32Array(STFT_BINS);
       for (let k = 0; k < STFT_BINS; k++) {
-        const freq = (k * sampleRate) / STFT_N;
-        this.binPenalty[k] = freq >= 250 && freq <= 3400 ? 0.85 : 1.15;
+        const freq = (k * sr) / STFT_N;
+        const isSpeechBand = freq >= 180 && freq <= 4000;
+        this.binPenalty[k] = isSpeechBand ? 0.65 : 1.35;
+        this.binFloor[k] = isSpeechBand ? 0.32 : 0.15;
       }
 
-      // Input framing ring & adaptive output jitter ring (8 frames = 80 ms capacity)
-      this.ringSize = this.frameLength * 8;
+      // Tier 1 Input framing ring & adaptive output jitter ring
+      this.ringSize = Math.max(8192, this.frameLength * 24);
       this.inRing = new Float32Array(this.ringSize);
       this.inWrite = 0;
       this.inRead = 0;
@@ -165,16 +223,17 @@
       this.outWrite = 0;
       this.outRead = 0;
       this.primed = false;
-      this.targetBufferFrames = MIN_BUFFER_FRAMES;
+      this.targetBufferFrames = this.minBufferFrames;
 
-      // Time-aligned dry Mid delay ring for optional 0-25% Dry Blend
-      this.dryRingSize = 8192;
+      // Time-aligned dry Mid delay ring for Tier 1 10% Dry Blend (896 + 1440 + jitter <= ~4500 samples)
+      this.dryRingSize = 16384;
       this.dryRing = new Float32Array(this.dryRingSize);
       this.dryWrite = 0;
       this.dryRead = 0;
       this.dryAligned = false;
+      this.drySideCutApplied = false;
 
-      // Per-frame Worker metadata ring synchronized with outRing
+      // Tier 1 per-frame Worker metadata ring synchronized with outRing
       this.metaInDb = new Float32Array(META_RING_SIZE);
       this.metaOutDb = new Float32Array(META_RING_SIZE);
       this.metaBand = new Float32Array(META_RING_SIZE);
@@ -185,16 +244,54 @@
       this.curOutDb = -120;
       this.curBand = 0;
 
-      // Underrun concealment & smooth 96-sample crossfade state
-      this.lastOutSample = 0;
-      this.concealSample = 0;
+      // Tier 2 Spleeter stereo input/output rings & synchronized metadata ring
+      this.spInL = new Float32Array(SPLEETER_RING_FRAMES);
+      this.spInR = new Float32Array(SPLEETER_RING_FRAMES);
+      this.spInWrite = 0;
+      this.spInRead = 0;
+
+      this.spOutL = new Float32Array(SPLEETER_RING_FRAMES);
+      this.spOutR = new Float32Array(SPLEETER_RING_FRAMES);
+      this.spOutWrite = 0;
+      this.spOutRead = 0;
+      this.spPrimed = false;
+      // Prebuffer ~160 ms of returned stereo samples once first Spleeter stride arrives
+      this.spTargetPrebuffer = 7680;
+      this.spMaxQueue = 48000;
+      this.spInFlight = 0;
+      this.spSeq = 0;
+      this.spQuantaSinceReturn = 0;
+      this.spComputeMs = 0;
+      this.spRtf = 0;
+
+      this.spMetaInDb = new Float32Array(META_RING_SIZE);
+      this.spMetaOutDb = new Float32Array(META_RING_SIZE);
+      this.spMetaBand = new Float32Array(META_RING_SIZE);
+      this.spMetaWrite = 0;
+      this.spMetaRead = 0;
+      this.spSamplesIntoMeta = 0;
+      this.spCurInDb = -120;
+      this.spCurOutDb = -120;
+      this.spCurBand = 0;
+
+      // Underrun concealment & smooth 192-sample crossfade state (stereo-safe)
+      this.lastOutL = 0;
+      this.lastOutR = 0;
+      this.concealL = 0;
+      this.concealR = 0;
       this.inUnderrunConceal = false;
       this.recoveryFadeIdx = CROSSFADE_SAMPLES;
 
-      // Trim crossfade state (used when shrinking buffer or trimming backlog drift)
+      // Trim crossfade state (used when shrinking Tier 1 buffer or trimming backlog drift)
       this.trimActive = false;
       this.trimFadeIdx = CROSSFADE_SAMPLES;
       this.trimOldSamples = new Float32Array(CROSSFADE_SAMPLES);
+
+      // Scratch stereo quantum buffers for Tier 1 and Tier 2 mixing (pre-allocated, zero GC)
+      this.t1BufL = new Float32Array(QUANTUM_LEN);
+      this.t1BufR = new Float32Array(QUANTUM_LEN);
+      this.t2BufL = new Float32Array(QUANTUM_LEN);
+      this.t2BufR = new Float32Array(QUANTUM_LEN);
 
       // Arrival-gap telemetry ring (p50 / p99 / max)
       this.lastFrameReturnMs = 0;
@@ -213,7 +310,6 @@
       this.cleanQuantaSinceUnderrun = 0;
 
       // Speech-Gated Adaptive Volume Leveler state
-      // Initial 2.5s active-speech window (64 samples @ ~40 ms) + 3.0s shift-detection window (75 samples)
       this.refRing = new Float32Array(64);
       this.refSortScratch = new Float32Array(64);
       this.refWrite = 0;
@@ -235,7 +331,7 @@
       this.currentGainDb = 0;
       this.currentLinearGain = 1.0;
 
-      // Stall-based watchdog & telemetry state (NEVER trips on music-only silence)
+      // Stall-based watchdog & telemetry state
       this.seqCounter = 0;
       this.inFlightCount = 0;
       this.quantaSinceWorkerReturn = 0;
@@ -258,6 +354,27 @@
           this.workerPort = data.port;
           this.workerReady = true;
           this.workerPort.onmessage = (ev) => this.handleWorkerReturn(ev.data);
+        } else if (data.type === "attach-spleeter-port" && data.port) {
+          this.resetSpleeterRings();
+          this.spleeterPort = data.port;
+          this.spleeterReady = true;
+          this.desiredTier = "tier2-spleeter";
+          this.spleeterPort.onmessage = (ev) => this.handleSpleeterReturn(ev.data);
+        } else if (data.type === "detach-spleeter-port") {
+          this.desiredTier = "tier1-df3";
+          if (this.tierMix > 0.001) {
+            this.beginTierFade(-1);
+          } else {
+            this.teardownSpleeterPort();
+          }
+        } else if (data.type === "set-desired-tier") {
+          const nextTier = data.tier === "tier2-spleeter" ? "tier2-spleeter" : "tier1-df3";
+          this.desiredTier = nextTier;
+          if (nextTier === "tier1-df3" && this.tierMix > 0.001) {
+            this.beginTierFade(-1);
+          }
+        } else if (typeof data.runtimeLabel === "string") {
+          this.runtimeLabel = data.runtimeLabel;
         } else if (typeof data.bypass === "boolean") {
           const wasBypassed = this.bypass;
           this.bypass = data.bypass;
@@ -265,7 +382,24 @@
             this.resetAudioRingsPreserveRef();
           }
         } else if (typeof data.sideCutEnabled === "boolean") {
+          const prev = this.sideCutEnabled;
           this.sideCutEnabled = data.sideCutEnabled;
+          if (prev !== this.sideCutEnabled) {
+            this.resetSideCutState();
+            // Adjust dryRead by exact +-896 samples so Tier 1 dry blend stays 100% phase-coherent
+            if (this.dryAligned) {
+              if (this.sideCutEnabled && !this.drySideCutApplied) {
+                this.dryRead =
+                  (this.dryRead - SIDE_CUT_ALGO_DELAY + this.dryRingSize) % this.dryRingSize;
+                this.drySideCutApplied = true;
+              } else if (!this.sideCutEnabled && this.drySideCutApplied) {
+                this.dryRead = (this.dryRead + SIDE_CUT_ALGO_DELAY) % this.dryRingSize;
+                this.drySideCutApplied = false;
+              }
+            }
+          }
+        } else if (typeof data.smoothTransitionsEnabled === "boolean") {
+          this.smoothTransitionsEnabled = data.smoothTransitionsEnabled;
         } else if (typeof data.levelerEnabled === "boolean") {
           this.levelerEnabled = data.levelerEnabled;
           if (!this.levelerEnabled) {
@@ -274,9 +408,55 @@
             this.levelerPhase = this.targetSpeechDb === null ? "learning" : "active";
           }
         } else if (typeof data.dryBlendPct === "number") {
-          this.dryBlendMix = Math.max(0, Math.min(0.25, data.dryBlendPct / 100));
+          this.tier1DryBlendMix = Math.max(0, Math.min(0.25, data.dryBlendPct / 100));
         }
       };
+    }
+
+    resetSideCutState() {
+      this.stftInMid.fill(0);
+      this.stftInSide.fill(0);
+      this.stftOla.fill(0);
+      this.stftOutFifo.fill(0);
+      this.stftPhase = 0;
+      this.rawBinGain.fill(1.0);
+      this.prevBinGain.fill(1.0);
+    }
+
+    resetSpleeterRings() {
+      this.spInWrite = 0;
+      this.spInRead = 0;
+      this.spOutWrite = 0;
+      this.spOutRead = 0;
+      this.spPrimed = false;
+      this.spInFlight = 0;
+      this.spQuantaSinceReturn = 0;
+      this.spMetaWrite = 0;
+      this.spMetaRead = 0;
+      this.spSamplesIntoMeta = 0;
+    }
+
+    teardownSpleeterPort() {
+      this.spleeterReady = false;
+      if (this.spleeterPort) {
+        this.spleeterPort.onmessage = null;
+        try {
+          this.spleeterPort.close();
+        } catch {
+          // ignore
+        }
+        this.spleeterPort = null;
+      }
+      this.resetSpleeterRings();
+      this.tierMix = 0;
+      this.tierFadeDir = 0;
+      this.activeTier = "tier1-df3";
+    }
+
+    beginTierFade(dir) {
+      if (this.tierFadeDir === dir) return;
+      this.tierFadeDir = dir;
+      this.tierFadeIdx = 0;
     }
 
     resetAudioRingsPreserveRef() {
@@ -289,6 +469,9 @@
       this.samplesIntoCurrentFrame = 0;
       this.primed = false;
       this.dryAligned = false;
+      this.drySideCutApplied = false;
+      this.resetSideCutState();
+      this.resetSpleeterRings();
       this.inUnderrunConceal = false;
       this.recoveryFadeIdx = CROSSFADE_SAMPLES;
       this.trimActive = false;
@@ -302,14 +485,21 @@
       return (write - read + this.ringSize) % this.ringSize;
     }
 
+    spRingAvailable(write, read) {
+      return (write - read + SPLEETER_RING_FRAMES) % SPLEETER_RING_FRAMES;
+    }
+
     metaAvailable() {
       return (this.metaWrite - this.metaRead + META_RING_SIZE) % META_RING_SIZE;
+    }
+
+    spMetaAvailable() {
+      return (this.spMetaWrite - this.spMetaRead + META_RING_SIZE) % META_RING_SIZE;
     }
 
     startCrossfadeTrim(dropSamples) {
       const avail = this.ringAvailable(this.outWrite, this.outRead);
       if (avail < dropSamples + CROSSFADE_SAMPLES) return;
-      // Save next 96 samples at current read pointer for smooth crossfade into jumped position
       let p = this.outRead;
       for (let i = 0; i < CROSSFADE_SAMPLES; i++) {
         this.trimOldSamples[i] = this.outRing[p];
@@ -319,9 +509,11 @@
       if (this.dryAligned) {
         this.dryRead = (this.dryRead + dropSamples) % this.dryRingSize;
       }
-      // Advance metadata ring proportionally
-      const framesSkipped = Math.floor((this.samplesIntoCurrentFrame + dropSamples) / this.frameLength);
-      this.samplesIntoCurrentFrame = (this.samplesIntoCurrentFrame + dropSamples) % this.frameLength;
+      const framesSkipped = Math.floor(
+        (this.samplesIntoCurrentFrame + dropSamples) / this.frameLength
+      );
+      this.samplesIntoCurrentFrame =
+        (this.samplesIntoCurrentFrame + dropSamples) % this.frameLength;
       for (let f = 0; f < framesSkipped && this.metaAvailable() > 1; f++) {
         this.metaRead = (this.metaRead + 1) % META_RING_SIZE;
       }
@@ -355,7 +547,7 @@
             this.outWrite = (this.outWrite + 1) % this.ringSize;
           }
           if (hasNonFinite) {
-            this.tripStallWatchdog("Non-finite NaN/Inf sample from DeepFilterNet3 Worker");
+            this.tripStallWatchdog("Non-finite NaN/Inf sample from Tier 1 Worker");
           } else {
             this.metaInDb[this.metaWrite] = typeof msg.inRmsDb === "number" ? msg.inRmsDb : -120;
             this.metaOutDb[this.metaWrite] = typeof msg.outRmsDb === "number" ? msg.outRmsDb : -120;
@@ -368,13 +560,67 @@
             this.quantaSinceWorkerReturn = 0;
           }
         } else if (msg.type === "worker-error") {
-          this.tripStallWatchdog(msg.error || "DeepFilterNet3 Worker frame error");
+          this.tripStallWatchdog(msg.error || "Tier 1 Worker frame error");
         }
-        if (this.freePool.length < POOL_SIZE) {
+        if (this.freePool.length < DF3_POOL_SIZE) {
           this.freePool.push(msg.buffer);
         }
       }
       if (this.inFlightCount > 0) this.inFlightCount--;
+    }
+
+    handleSpleeterReturn(msg) {
+      if (!msg) return;
+      if (msg.buffer) {
+        if (msg.type === "spleeter-out" && msg.ok) {
+          const interleaved = new Float32Array(msg.buffer);
+          const frames = interleaved.length >> 1;
+          let hasNonFinite = false;
+          for (let i = 0; i < interleaved.length; i++) {
+            if (!Number.isFinite(interleaved[i])) {
+              hasNonFinite = true;
+              break;
+            }
+          }
+          if (!hasNonFinite && frames > 0) {
+            for (let f = 0; f < frames; f++) {
+              this.spOutL[this.spOutWrite] = interleaved[f * 2];
+              this.spOutR[this.spOutWrite] = interleaved[f * 2 + 1];
+              this.spOutWrite = (this.spOutWrite + 1) % SPLEETER_RING_FRAMES;
+            }
+            this.spMetaInDb[this.spMetaWrite] =
+              typeof msg.inRmsDb === "number" ? msg.inRmsDb : -120;
+            this.spMetaOutDb[this.spMetaWrite] =
+              typeof msg.outRmsDb === "number" ? msg.outRmsDb : -120;
+            this.spMetaBand[this.spMetaWrite] =
+              typeof msg.speechBandRatio === "number" ? msg.speechBandRatio : 0;
+            this.spMetaWrite = (this.spMetaWrite + 1) % META_RING_SIZE;
+
+            if (typeof msg.computeMs === "number" && msg.computeMs > 0) {
+              this.spComputeMs = msg.computeMs;
+            }
+            if (typeof msg.rtf === "number" && msg.rtf > 0) {
+              this.spRtf = msg.rtf;
+            }
+            this.spQuantaSinceReturn = 0;
+          } else if (hasNonFinite) {
+            this.port.postMessage({
+              type: "spleeter-fallback",
+              reason: "Non-finite output from Music Separation Worker",
+            });
+            this.desiredTier = "tier1-df3";
+            this.beginTierFade(-1);
+          }
+        }
+        if (this.spleeterFreePool.length < SPLEETER_POOL_SIZE) {
+          this.spleeterFreePool.push(msg.buffer);
+        }
+      }
+      if (typeof msg.releasedChunks === "number" && msg.releasedChunks > 0) {
+        this.spInFlight = Math.max(0, this.spInFlight - msg.releasedChunks);
+      } else if (this.spInFlight > 0) {
+        this.spInFlight--;
+      }
     }
 
     tripStallWatchdog(reason) {
@@ -384,45 +630,71 @@
       this.port.postMessage({ type: "watchdog-tripped", reason });
     }
 
-    runCausalSideCut(inL, inR, len) {
-      if (len !== STFT_HOP) {
+    // Stage 1: 1024-pt FFT / 256-hop Periodic Sqrt-Hann Causal Stereo Side-Cut
+    // Processes 128-sample Web Audio quanta with exact 896-sample (1024 - 128) constant delay.
+    runCausalSideCut1024(inL, inR, len) {
+      if (len !== QUANTUM_LEN) {
         for (let i = 0; i < len; i++) {
           this.sideCutMono[i] = 0.5 * (inL[i] + inR[i]);
         }
         return;
       }
 
-      for (let i = 0; i < STFT_HOP; i++) {
-        const w0 = SINE_WIN[i];
-        this.mRe[i] = this.prevMid[i] * w0;
-        this.mIm[i] = 0;
-        this.sRe[i] = this.prevSide[i] * w0;
-        this.sIm[i] = 0;
-
-        const m = 0.5 * (inL[i] + inR[i]);
-        const s = 0.5 * (inL[i] - inR[i]);
-        this.prevMid[i] = m;
-        this.prevSide[i] = s;
-
-        const w1 = SINE_WIN[STFT_HOP + i];
-        this.mRe[STFT_HOP + i] = m * w1;
-        this.mIm[STFT_HOP + i] = 0;
-        this.sRe[STFT_HOP + i] = s * w1;
-        this.sIm[STFT_HOP + i] = 0;
+      if (this.stftPhase === 0) {
+        // First 128-sample quantum of 256-sample hop -> write into [768..895]
+        const base = STFT_N - STFT_HOP; // 768
+        for (let i = 0; i < QUANTUM_LEN; i++) {
+          this.stftInMid[base + i] = 0.5 * (inL[i] + inR[i]);
+          this.stftInSide[base + i] = 0.5 * (inL[i] - inR[i]);
+          this.sideCutMono[i] = this.stftOutFifo[QUANTUM_LEN + i];
+        }
+        this.stftPhase = 1;
+        return;
       }
 
-      fft256(this.mRe, this.mIm, false);
-      fft256(this.sRe, this.sIm, false);
+      // Second 128-sample quantum of 256-sample hop -> write into [896..1023] and run 1024-pt STFT
+      const base = STFT_N - QUANTUM_LEN; // 896
+      for (let i = 0; i < QUANTUM_LEN; i++) {
+        this.stftInMid[base + i] = 0.5 * (inL[i] + inR[i]);
+        this.stftInSide[base + i] = 0.5 * (inL[i] - inR[i]);
+      }
 
+      for (let i = 0; i < STFT_N; i++) {
+        const w = SQRT_HANN_1024[i];
+        this.mRe[i] = this.stftInMid[i] * w;
+        this.mIm[i] = 0;
+        this.sRe[i] = this.stftInSide[i] * w;
+        this.sIm[i] = 0;
+      }
+
+      fft1024(this.mRe, this.mIm, false);
+      fft1024(this.sRe, this.sIm, false);
+
+      // Gentle vocal-formant preserving Side-to-Mid attenuation (floor 0.32 inside 180-4000 Hz, 0.15 outside)
       for (let k = 0; k < STFT_BINS; k++) {
         const mPow = this.mRe[k] * this.mRe[k] + this.mIm[k] * this.mIm[k];
         const sPow = this.sRe[k] * this.sRe[k] + this.sIm[k] * this.sIm[k];
         const sideRatio = sPow / (mPow + 1e-10);
-        // Gentler floor (0.22) and softer slope (1.6) with speech-core bias (250-3400 Hz)
-        const targetGain = Math.max(0.22, 1.0 / (1.0 + 1.6 * sideRatio * this.binPenalty[k]));
-        const alpha = targetGain > this.prevBinGain[k] ? 0.55 : 0.25;
+        const targetGain = Math.max(
+          this.binFloor[k],
+          1.0 / (1.0 + 1.5 * sideRatio * this.binPenalty[k])
+        );
+        // Slower asymmetric smoothing: attack = 0.12 (cuts music), release = 0.05 (prevents pumping)
+        const alpha = targetGain < this.prevBinGain[k] ? 0.12 : 0.05;
         const g = this.prevBinGain[k] + alpha * (targetGain - this.prevBinGain[k]);
         this.prevBinGain[k] = g;
+        this.rawBinGain[k] = g;
+      }
+
+      // 5-tap spectral smoothing [0.08, 0.22, 0.40, 0.22, 0.08] prevents narrowband comb ripples
+      const maxBin = STFT_BINS - 1;
+      for (let k = 0; k < STFT_BINS; k++) {
+        const gM2 = this.rawBinGain[k > 1 ? k - 2 : 0];
+        const gM1 = this.rawBinGain[k > 0 ? k - 1 : 0];
+        const g0 = this.rawBinGain[k];
+        const gP1 = this.rawBinGain[k < maxBin ? k + 1 : maxBin];
+        const gP2 = this.rawBinGain[k + 1 < maxBin ? k + 2 : maxBin];
+        const g = 0.08 * gM2 + 0.22 * gM1 + 0.40 * g0 + 0.22 * gP1 + 0.08 * gP2;
 
         this.mRe[k] *= g;
         this.mIm[k] *= g;
@@ -433,33 +705,51 @@
         }
       }
 
-      fft256(this.mRe, this.mIm, true);
+      fft1024(this.mRe, this.mIm, true);
+
+      // Overlap-add synthesis with 0.5 * sqrt-Hann (perfect COLA = 1.000000 at 75% overlap)
+      for (let i = 0; i < STFT_N; i++) {
+        this.stftOla[i] += this.mRe[i] * SYNTH_SQRT_HANN_1024[i];
+      }
 
       for (let i = 0; i < STFT_HOP; i++) {
-        this.sideCutMono[i] = this.prevOutTail[i] + this.mRe[i] * SINE_WIN[i];
-        this.prevOutTail[i] = this.mRe[STFT_HOP + i] * SINE_WIN[STFT_HOP + i];
+        this.stftOutFifo[i] = this.stftOla[i];
       }
+
+      // Shift OLA and input sliding windows left by 256 samples (zero allocations)
+      this.stftOla.copyWithin(0, STFT_HOP);
+      this.stftOla.fill(0, STFT_N - STFT_HOP);
+      this.stftInMid.copyWithin(0, STFT_HOP);
+      this.stftInSide.copyWithin(0, STFT_HOP);
+
+      for (let i = 0; i < QUANTUM_LEN; i++) {
+        this.sideCutMono[i] = this.stftOutFifo[i];
+      }
+      this.stftPhase = 0;
     }
 
-    updateLevelerPerQuantum(quantumRmsDb) {
-      const dt = STFT_HOP / sampleRate; // ~0.002667 s @ 48 kHz
+    updateLevelerPerQuantum(quantumRmsDb, inDb, outDb, bandRatio) {
+      const dt = QUANTUM_LEN / this.sr; // ~0.002667 s @ 48 kHz
 
-      // DF3 preservation-ratio + 300-3400 Hz speech-band gate
-      const preservationDb = this.curOutDb - this.curInDb;
+      // Retuned loud-music speech gate:
+      // Allows leveler tracking when speech sits under loud music (+10 dB music -> preservation -12..-16 dB)
+      // or when isolated voice output itself exceeds -30 dBFS with >=36% energy in 300-3400 Hz.
+      const preservationDb = outDb - inDb;
       const isDirectSpeech =
-        this.curOutDb > -44.0 && preservationDb > -8.5 && this.curBand > 0.42;
+        outDb > -44.0 && (preservationDb > -18.0 || outDb > -30.0) && bandRatio > 0.36;
 
       if (isDirectSpeech) {
-        this.speechHangoverQuanta = 94; // ~250 ms hangover across consonant/syllable gaps
+        this.speechHangoverQuanta = 105; // ~280 ms hangover @ 48 kHz bridges natural inter-word gaps
         this.nonSpeechQuanta = 0;
-        const envAlpha = 1.0 - Math.exp(-dt / 0.06);
-        this.speechEnvDb += envAlpha * (Math.max(-44, Math.min(-6, quantumRmsDb)) - this.speechEnvDb);
+        const clampedQuantumDb = Math.max(-44, Math.min(-6, quantumRmsDb));
+        const envTau = clampedQuantumDb > this.speechEnvDb ? 0.25 : 0.65;
+        const envAlpha = 1.0 - Math.exp(-dt / envTau);
+        this.speechEnvDb += envAlpha * (clampedQuantumDb - this.speechEnvDb);
 
-        // Sample active speech every ~40 ms (15 quanta) for 75th-percentile natural voice reference
         this.speechSampleTick++;
         if (this.speechSampleTick >= 15) {
           this.speechSampleTick = 0;
-          const clampedDb = Math.max(-36, Math.min(-8, this.curOutDb));
+          const clampedDb = Math.max(-36, Math.min(-8, this.speechEnvDb));
 
           this.refRing[this.refWrite] = clampedDb;
           this.refWrite = (this.refWrite + 1) % this.refRing.length;
@@ -469,7 +759,12 @@
           this.recentWrite = (this.recentWrite + 1) % this.recentRing.length;
           if (this.recentCount < this.recentRing.length) this.recentCount++;
 
-          const ref75 = percentileFromRing(this.refRing, this.refCount, this.refSortScratch, 0.75);
+          const ref75 = percentileFromRing(
+            this.refRing,
+            this.refCount,
+            this.refSortScratch,
+            0.75
+          );
           const recent75 = percentileFromRing(
             this.recentRing,
             this.recentCount,
@@ -480,7 +775,6 @@
           const clampedRecent = Math.max(-32, Math.min(-12, recent75));
 
           if (this.refCount < 55) {
-            // Learning phase (~2.2-2.5 s of active speech); soft-seed after ~0.6 s for smooth entry
             if (this.refCount >= 15) {
               this.targetSpeechDb =
                 this.targetSpeechDb === null
@@ -496,7 +790,6 @@
               this.levelerPhase = this.levelerEnabled ? "active" : "off";
             }
 
-            // Detect sustained shift (> 4.5 dB for >= 3.0 s, e.g. YouTube autoplay / intro ending)
             if (this.recentCount >= 50 && Math.abs(clampedRecent - this.targetSpeechDb) > 4.5) {
               this.shiftQuanta += 15;
               if (this.shiftQuanta >= 1125 && this.levelerEnabled) {
@@ -507,16 +800,14 @@
             }
 
             if (this.levelerPhase === "relearning") {
-              // Fast ~1.5 s re-learn toward new video's natural voice level
-              const relearnAlpha = 1.0 - Math.exp(-0.04 / 1.5);
+              const relearnAlpha = 1.0 - Math.exp(-0.04 / 1.8);
               this.targetSpeechDb += relearnAlpha * (clampedRecent - this.targetSpeechDb);
               if (Math.abs(clampedRecent - this.targetSpeechDb) < 1.0) {
                 this.levelerPhase = this.levelerEnabled ? "active" : "off";
                 this.shiftQuanta = 0;
               }
             } else {
-              // Ultra-slow ~20 s drift during steady active playback
-              const driftAlpha = 1.0 - Math.exp(-0.04 / 20.0);
+              const driftAlpha = 1.0 - Math.exp(-0.04 / 24.0);
               this.targetSpeechDb += driftAlpha * (clampedRef - this.targetSpeechDb);
             }
           }
@@ -526,35 +817,38 @@
         this.nonSpeechQuanta++;
       }
 
+      const activeSpeech = isDirectSpeech || this.speechHangoverQuanta > 0;
+
+      // Wet-only smooth transition guard (-4.5 dB settle during non-speech pauses, ~35 ms onset)
+      const targetWetTransDb = this.smoothTransitionsEnabled && !activeSpeech ? -4.5 : 0.0;
+      const wetTransTau = targetWetTransDb < this.wetTransitionGainDb ? 0.24 : 0.035;
+      const wetTransAlpha = 1.0 - Math.exp(-dt / wetTransTau);
+      this.wetTransitionGainDb += wetTransAlpha * (targetWetTransDb - this.wetTransitionGainDb);
+
       if (!this.levelerEnabled) {
         this.levelerPhase = "off";
-        const offAlpha = 1.0 - Math.exp(-dt / 0.15);
+        const offAlpha = 1.0 - Math.exp(-dt / 0.25);
         this.currentGainDb += offAlpha * (0 - this.currentGainDb);
         return;
       }
 
       if (this.targetSpeechDb === null) {
-        this.currentGainDb *= 0.99;
+        this.currentGainDb *= 0.995;
         return;
       }
 
-      const activeSpeech = isDirectSpeech || this.speechHangoverQuanta > 0;
       if (activeSpeech) {
         const errDb = this.targetSpeechDb - this.speechEnvDb;
-        // ±1.5 dB deadband preserves natural emphasis without hunting
         let desiredGainDb = 0;
-        if (errDb > 1.5) desiredGainDb = errDb - 1.5;
-        else if (errDb < -1.5) desiredGainDb = errDb + 1.5;
-        // Strict conservative gain range [-9 dB, +6 dB] to prevent amplifying hiss/artifacts
-        desiredGainDb = Math.max(-9.0, Math.min(6.0, desiredGainDb));
+        if (errDb > 2.5) desiredGainDb = errDb - 2.5;
+        else if (errDb < -2.5) desiredGainDb = errDb + 2.5;
+        desiredGainDb = Math.max(-5.0, Math.min(3.0, desiredGainDb));
 
-        // Asymmetric glide: ~200 ms down on loud surges, ~750 ms up on phrase dips
-        const tau = desiredGainDb < this.currentGainDb ? 0.2 : 0.75;
+        const tau = desiredGainDb < this.currentGainDb ? 0.65 : 2.0;
         const alpha = 1.0 - Math.exp(-dt / tau);
         this.currentGainDb += alpha * (desiredGainDb - this.currentGainDb);
-      } else if (this.nonSpeechQuanta > 1500) {
-        // After > 4.0 s of non-speech/music-only, gently relax gain back toward 0 dB (tau = 3.0 s)
-        const relaxAlpha = 1.0 - Math.exp(-dt / 3.0);
+      } else if (this.nonSpeechQuanta > 450) {
+        const relaxAlpha = 1.0 - Math.exp(-dt / 1.5);
         this.currentGainDb += relaxAlpha * (0 - this.currentGainDb);
       }
     }
@@ -573,7 +867,7 @@
       const len = inL.length;
       this.quantumCounter++;
 
-      // Check input energy solely for informational DRM / paused-tab indicator (never trips bypass)
+      // Informational DRM / paused-tab indicator (never trips bypass)
       let inEnergy = 0;
       for (let i = 0; i < len; i++) {
         const l = inL[i];
@@ -590,235 +884,414 @@
         this.drmSilentInput = false;
       }
 
-      // True stereo passthrough when bypassed or before Worker is attached
-      if (this.bypass || !this.workerReady || !this.workerPort) {
+      if (this.bypass || (!this.workerReady && !this.spleeterReady)) {
         outL.set(inL);
         if (outR !== outL) outR.set(inR);
         return true;
       }
 
-      // Record raw Mid into dry delay ring for optional time-aligned Dry Blend
-      for (let i = 0; i < len; i++) {
-        this.dryRing[this.dryWrite] = 0.5 * (inL[i] + inR[i]);
-        this.dryWrite = (this.dryWrite + 1) % this.dryRingSize;
-      }
+      const needTier1 = this.workerReady && this.workerPort && this.tierMix < 0.999;
+      const needTier2 =
+        this.spleeterReady &&
+        this.spleeterPort &&
+        (this.desiredTier === "tier2-spleeter" || this.tierMix > 0.001);
 
-      // Stage 1: Optional gentler Causal Stereo Side-Cut (or clean Mid sum when OFF)
-      if (this.sideCutEnabled && input.length > 1) {
-        this.runCausalSideCut(inL, inR, len);
+      // ------------------------------------------------------------------
+      // 1. Feed Tier 2 Spleeter stereo ring whenever Tier 2 is desired/fading
+      // ------------------------------------------------------------------
+      if (needTier2) {
         for (let i = 0; i < len; i++) {
-          this.inRing[this.inWrite] = this.sideCutMono[i];
-          this.inWrite = (this.inWrite + 1) % this.ringSize;
+          this.spInL[this.spInWrite] = inL[i];
+          this.spInR[this.spInWrite] = inR[i];
+          this.spInWrite = (this.spInWrite + 1) % SPLEETER_RING_FRAMES;
         }
-      } else {
-        for (let i = 0; i < len; i++) {
-          this.inRing[this.inWrite] = 0.5 * (inL[i] + inR[i]);
-          this.inWrite = (this.inWrite + 1) % this.ringSize;
-        }
-      }
-
-      // Stage 2: Dispatch 480-sample frames to dedicated Worker using pooled ArrayBuffers
-      while (this.ringAvailable(this.inWrite, this.inRead) >= this.frameLength) {
-        if (this.freePool.length === 0) {
-          this.quantaSinceWorkerReturn++;
-          break;
-        }
-        const buf = this.freePool.pop();
-        const view = new Float32Array(buf);
-        for (let i = 0; i < this.frameLength; i++) {
-          view[i] = this.inRing[this.inRead];
-          this.inRead = (this.inRead + 1) % this.ringSize;
-        }
-        this.inFlightCount++;
-        this.workerPort.postMessage({ type: "frame", buffer: buf, seq: ++this.seqCounter }, [buf]);
-      }
-
-      // Worker heartbeat stall watchdog (~75 quanta ≈ 200 ms @ 48 kHz)
-      if (this.inFlightCount > 0) {
-        this.quantaSinceWorkerReturn++;
-        if (this.quantaSinceWorkerReturn >= 75) {
-          this.tripStallWatchdog("Worker heartbeat stall (>200 ms without frame return)");
-          outL.set(inL);
-          if (outR !== outL) outR.set(inR);
-          return true;
-        }
-      }
-
-      // Stage 3: Adaptive 2-4 frame jitter ring + smooth underrun concealment
-      const targetPrebufferSamples = this.targetBufferFrames * this.frameLength;
-      let availOut = this.ringAvailable(this.outWrite, this.outRead);
-
-      if (!this.primed) {
-        if (availOut >= targetPrebufferSamples) {
-          this.primed = true;
-          // Align dry Mid read pointer to exact pipeline delay (DF3 1440-sample lookahead + queued samples)
-          const availIn = this.ringAvailable(this.inWrite, this.inRead);
-          const sideCutSamples = this.sideCutEnabled && input.length > 1 ? STFT_HOP : 0;
-          const totalDelaySamples =
-            this.frameLength * 3 + availIn + this.inFlightCount * this.frameLength + availOut + sideCutSamples;
-          this.dryRead =
-            (this.dryWrite - Math.min(this.dryRingSize - 256, totalDelaySamples) + this.dryRingSize) %
-            this.dryRingSize;
-          this.dryAligned = true;
-        } else {
-          if (this.inUnderrunConceal) {
-            for (let i = 0; i < len; i++) {
-              this.concealSample *= 0.96;
-              this.lastOutSample = this.concealSample;
-              outL[i] = this.concealSample;
-              if (outR !== outL) outR[i] = this.concealSample;
-            }
-          } else {
-            outL.fill(0);
-            if (outR !== outL) outR.fill(0);
+        while (this.spRingAvailable(this.spInWrite, this.spInRead) >= SPLEETER_FRAME_SAMPLES) {
+          if (this.spleeterFreePool.length === 0) break;
+          const buf = this.spleeterFreePool.pop();
+          const view = new Float32Array(buf);
+          for (let f = 0; f < SPLEETER_FRAME_SAMPLES; f++) {
+            view[f * 2] = this.spInL[this.spInRead];
+            view[f * 2 + 1] = this.spInR[this.spInRead];
+            this.spInRead = (this.spInRead + 1) % SPLEETER_RING_FRAMES;
           }
-          return true;
+          this.spInFlight++;
+          this.spleeterPort.postMessage(
+            { type: "spleeter-in", buffer: buf, seq: ++this.spSeq },
+            [buf]
+          );
+        }
+
+        const spAvail = this.spRingAvailable(this.spOutWrite, this.spOutRead);
+        if (!this.spPrimed && spAvail >= this.spTargetPrebuffer) {
+          this.spPrimed = true;
+          if (this.desiredTier === "tier2-spleeter" && this.tierMix < 0.999) {
+            this.beginTierFade(1);
+          }
+        }
+
+        // Guard against unbounded Tier 2 queue drift
+        if (this.spPrimed && spAvail > this.spMaxQueue) {
+          const drop = spAvail - this.spTargetPrebuffer;
+          this.spOutRead = (this.spOutRead + drop) % SPLEETER_RING_FRAMES;
+        }
+
+        // Spleeter stall guard (~2.5 s without any stride return once primed)
+        if (this.spInFlight > 0) {
+          this.spQuantaSinceReturn++;
+          if (this.spQuantaSinceReturn >= 950) {
+            this.port.postMessage({
+              type: "spleeter-fallback",
+              reason: "Heavy Music mode exceeded CPU budget — switched to Zero-Lag mode",
+            });
+            this.desiredTier = "tier1-df3";
+            this.beginTierFade(-1);
+          }
         }
       }
 
-      // Backlog drift guard: smoothly crossfade-trim if > (target + 2) frames queued
-      if (!this.trimActive && availOut > (this.targetBufferFrames + 2) * this.frameLength) {
-        this.startCrossfadeTrim(availOut - targetPrebufferSamples);
-        availOut = this.ringAvailable(this.outWrite, this.outRead);
-      }
+      // ------------------------------------------------------------------
+      // 2. Feed Tier 1 DF3 pipeline whenever Tier 1 is active or crossfading
+      // ------------------------------------------------------------------
+      let t1Valid = false;
+      if (needTier1) {
+        // Record raw Mid into dry delay ring for exact 896-sample phase-aligned Tier 1 Dry Blend
+        for (let i = 0; i < len; i++) {
+          this.dryRing[this.dryWrite] = 0.5 * (inL[i] + inR[i]);
+          this.dryWrite = (this.dryWrite + 1) % this.dryRingSize;
+        }
 
-      if (availOut >= len) {
-        this.consecutiveUnderruns = 0;
-        this.cleanQuantaSinceUnderrun++;
+        const useSideCut = this.sideCutEnabled && input.length > 1;
+        if (useSideCut) {
+          this.runCausalSideCut1024(inL, inR, len);
+          for (let i = 0; i < len; i++) {
+            this.inRing[this.inWrite] = this.sideCutMono[i];
+            this.inWrite = (this.inWrite + 1) % this.ringSize;
+          }
+        } else {
+          for (let i = 0; i < len; i++) {
+            this.inRing[this.inWrite] = 0.5 * (inL[i] + inR[i]);
+            this.inWrite = (this.inWrite + 1) % this.ringSize;
+          }
+        }
 
-        // Slow adaptive shrink back toward 2 frames after 20 s clean playback & p99 < 14 ms
-        if (
-          this.cleanQuantaSinceUnderrun >= 7500 &&
-          this.targetBufferFrames > MIN_BUFFER_FRAMES &&
-          this.arrivalP99Ms > 0 &&
-          this.arrivalP99Ms < 14.0 &&
-          !this.trimActive
-        ) {
-          this.targetBufferFrames--;
-          this.cleanQuantaSinceUnderrun = 0;
-          if (availOut > this.targetBufferFrames * this.frameLength + CROSSFADE_SAMPLES) {
-            this.startCrossfadeTrim(this.frameLength);
+        while (this.ringAvailable(this.inWrite, this.inRead) >= this.frameLength) {
+          if (this.freePool.length === 0) {
+            this.quantaSinceWorkerReturn++;
+            break;
+          }
+          const buf = this.freePool.pop();
+          const view = new Float32Array(buf);
+          for (let i = 0; i < this.frameLength; i++) {
+            view[i] = this.inRing[this.inRead];
+            this.inRead = (this.inRead + 1) % this.ringSize;
+          }
+          this.inFlightCount++;
+          this.workerPort.postMessage(
+            { type: "frame", buffer: buf, seq: ++this.seqCounter },
+            [buf]
+          );
+        }
+
+        if (this.inFlightCount > 0) {
+          this.quantaSinceWorkerReturn++;
+          if (this.quantaSinceWorkerReturn >= 75) {
+            this.tripStallWatchdog("Worker heartbeat stall (>200 ms without frame return)");
+            outL.set(inL);
+            if (outR !== outL) outR.set(inR);
+            return true;
+          }
+        }
+
+        const targetPrebufferSamples = this.targetBufferFrames * this.frameLength;
+        let availOut = this.ringAvailable(this.outWrite, this.outRead);
+
+        if (!this.primed) {
+          if (availOut >= targetPrebufferSamples) {
+            this.primed = true;
+            // Exact dry-delay alignment:
+            // (sideCutEnabled ? 896 : 0) + df3LookaheadSamples + availIn + inFlight + availOut
+            const availIn = this.ringAvailable(this.inWrite, this.inRead);
+            const sideCutDelay = useSideCut ? SIDE_CUT_ALGO_DELAY : 0;
+            const totalDelaySamples =
+              sideCutDelay +
+              this.modelLookaheadSamples +
+              availIn +
+              this.inFlightCount * this.frameLength +
+              availOut;
+            this.dryRead =
+              (this.dryWrite -
+                Math.min(this.dryRingSize - 256, totalDelaySamples) +
+                this.dryRingSize) %
+              this.dryRingSize;
+            this.dryAligned = true;
+            this.drySideCutApplied = useSideCut;
+          }
+        }
+
+        if (this.primed) {
+          if (
+            !this.trimActive &&
+            availOut > (this.targetBufferFrames + this.trimHeadroomFrames) * this.frameLength
+          ) {
+            this.startCrossfadeTrim(availOut - targetPrebufferSamples);
             availOut = this.ringAvailable(this.outWrite, this.outRead);
           }
-        }
 
-        // Advance synchronized per-frame Worker metadata
-        if (this.samplesIntoCurrentFrame === 0 && this.metaAvailable() > 0) {
-          this.curInDb = this.metaInDb[this.metaRead];
-          this.curOutDb = this.metaOutDb[this.metaRead];
-          this.curBand = this.metaBand[this.metaRead];
-          this.metaRead = (this.metaRead + 1) % META_RING_SIZE;
-        }
+          if (availOut >= len) {
+            this.consecutiveUnderruns = 0;
+            this.cleanQuantaSinceUnderrun++;
 
-        // Compute pre-leveler quantum RMS for smooth envelope tracking
-        let qSq = 0;
-        let pos = this.outRead;
-        for (let i = 0; i < len; i++) {
-          const s = this.outRing[pos];
-          qSq += s * s;
-          pos = (pos + 1) % this.ringSize;
-        }
-        const quantumRmsDb = 10 * Math.log10(qSq / len + 1e-12);
-        this.updateLevelerPerQuantum(quantumRmsDb);
-
-        const targetLinearGain = Math.pow(10, this.currentGainDb / 20);
-        const gainStep = (targetLinearGain - this.currentLinearGain) / len;
-        const dryMix = this.dryBlendMix;
-        const wetMix = 1.0 - dryMix;
-
-        pos = this.outRead;
-        let dPos = this.dryRead;
-        for (let i = 0; i < len; i++) {
-          let y = this.outRing[pos];
-          pos = (pos + 1) % this.ringSize;
-
-          // Smooth 96-sample crossfade if trimming excess buffer
-          if (this.trimActive) {
-            const w = COS_RAMP[this.trimFadeIdx];
-            y = this.trimOldSamples[this.trimFadeIdx] * (1.0 - w) + y * w;
-            this.trimFadeIdx++;
-            if (this.trimFadeIdx >= CROSSFADE_SAMPLES) this.trimActive = false;
-          }
-
-          // Smooth 96-sample cosine recovery crossfade after an underrun
-          if (this.inUnderrunConceal) {
-            const w = COS_RAMP[this.recoveryFadeIdx];
-            y = this.concealSample * (1.0 - w) + y * w;
-            this.recoveryFadeIdx++;
-            if (this.recoveryFadeIdx >= CROSSFADE_SAMPLES) {
-              this.inUnderrunConceal = false;
+            if (
+              this.cleanQuantaSinceUnderrun >= 7500 &&
+              this.targetBufferFrames > this.minBufferFrames &&
+              this.arrivalP99Ms > 0 &&
+              this.arrivalP99Ms < this.shrinkP99ThresholdMs &&
+              !this.trimActive
+            ) {
+              this.targetBufferFrames--;
+              this.cleanQuantaSinceUnderrun = 0;
+              if (availOut > this.targetBufferFrames * this.frameLength + CROSSFADE_SAMPLES) {
+                this.startCrossfadeTrim(this.frameLength);
+                availOut = this.ringAvailable(this.outWrite, this.outRead);
+              }
             }
-          }
 
-          // Optional time-aligned Dry Mid Blend (for fast per-beat ducking mitigation)
-          if (dryMix > 0 && this.dryAligned) {
-            y = wetMix * y + dryMix * this.dryRing[dPos];
-          }
-          dPos = (dPos + 1) % this.dryRingSize;
+            if (this.samplesIntoCurrentFrame === 0 && this.metaAvailable() > 0) {
+              this.curInDb = this.metaInDb[this.metaRead];
+              this.curOutDb = this.metaOutDb[this.metaRead];
+              this.curBand = this.metaBand[this.metaRead];
+              this.metaRead = (this.metaRead + 1) % META_RING_SIZE;
+            }
 
-          // Apply smoothly interpolated leveler gain + transparent soft-knee limiter
-          this.currentLinearGain += gainStep;
-          const outSample = softLimit(y * this.currentLinearGain);
-          this.lastOutSample = outSample;
-          outL[i] = outSample;
-          if (outR !== outL) outR[i] = outSample;
-        }
+            // Read Tier 1 wet mono + exact phase-aligned 10% dry Mid blend into t1BufL/t1BufR
+            const targetDryMix = this.tier1DryBlendMix;
+            const dryMixStep = (targetDryMix - this.currentDryMix) / len;
+            let pos = this.outRead;
+            let dPos = this.dryRead;
+            for (let i = 0; i < len; i++) {
+              let y = this.outRing[pos];
+              pos = (pos + 1) % this.ringSize;
 
-        this.outRead = pos;
-        this.dryRead = dPos;
-        this.samplesIntoCurrentFrame += len;
-        if (this.samplesIntoCurrentFrame >= this.frameLength) {
-          this.samplesIntoCurrentFrame -= this.frameLength;
-          if (this.metaAvailable() > 0) {
-            this.curInDb = this.metaInDb[this.metaRead];
-            this.curOutDb = this.metaOutDb[this.metaRead];
-            this.curBand = this.metaBand[this.metaRead];
-            this.metaRead = (this.metaRead + 1) % META_RING_SIZE;
+              if (this.trimActive) {
+                const w = COS_RAMP[this.trimFadeIdx];
+                y = this.trimOldSamples[this.trimFadeIdx] * (1.0 - w) + y * w;
+                this.trimFadeIdx++;
+                if (this.trimFadeIdx >= CROSSFADE_SAMPLES) this.trimActive = false;
+              }
+
+              if (this.inUnderrunConceal) {
+                const w = COS_RAMP[this.recoveryFadeIdx];
+                y = this.concealL * (1.0 - w) + y * w;
+                this.recoveryFadeIdx++;
+                if (this.recoveryFadeIdx >= CROSSFADE_SAMPLES) {
+                  this.inUnderrunConceal = false;
+                }
+              }
+
+              this.currentDryMix += dryMixStep;
+              if (this.currentDryMix > 0.0005 && this.dryAligned) {
+                y = (1.0 - this.currentDryMix) * y + this.currentDryMix * this.dryRing[dPos];
+              }
+              dPos = (dPos + 1) % this.dryRingSize;
+
+              this.t1BufL[i] = y;
+              this.t1BufR[i] = y;
+            }
+
+            this.outRead = pos;
+            this.dryRead = dPos;
+            this.samplesIntoCurrentFrame += len;
+            if (this.samplesIntoCurrentFrame >= this.frameLength) {
+              this.samplesIntoCurrentFrame -= this.frameLength;
+              if (this.metaAvailable() > 0) {
+                this.curInDb = this.metaInDb[this.metaRead];
+                this.curOutDb = this.metaOutDb[this.metaRead];
+                this.curBand = this.metaBand[this.metaRead];
+                this.metaRead = (this.metaRead + 1) % META_RING_SIZE;
+              }
+            }
+            t1Valid = true;
           }
         }
       } else {
-        // Real ring underrun -> smooth 128-sample exponential decay (NO hard zero cliff!)
-        this.totalUnderruns++;
-        this.consecutiveUnderruns++;
-        this.cleanQuantaSinceUnderrun = 0;
-
-        // Track underruns inside 5 s (1875 quanta) window for adaptive buffer growth
-        this.underrunQuantaRing[this.underrunRingIdx] = this.quantumCounter;
-        this.underrunRingIdx = (this.underrunRingIdx + 1) % this.underrunQuantaRing.length;
-        let recentUnderruns = 0;
-        for (let k = 0; k < this.underrunQuantaRing.length; k++) {
-          if (this.quantumCounter - this.underrunQuantaRing[k] <= 1875) {
-            recentUnderruns++;
-          }
-        }
-        if (recentUnderruns >= 3 && this.targetBufferFrames < MAX_BUFFER_FRAMES) {
-          this.targetBufferFrames++;
-          this.underrunQuantaRing.fill(-999999);
-          this.primed = false; // Re-prime cleanly to new targetBufferFrames on recovery
-        }
-
-        if (!this.inUnderrunConceal) {
-          this.concealSample = this.lastOutSample;
-          this.inUnderrunConceal = true;
-        }
-        this.recoveryFadeIdx = 0;
-
-        for (let i = 0; i < len; i++) {
-          this.concealSample *= 0.96;
-          this.lastOutSample = this.concealSample;
-          outL[i] = this.concealSample;
-          if (outR !== outL) outR[i] = this.concealSample;
-        }
-
-        if (this.consecutiveUnderruns >= 15) {
-          this.tripStallWatchdog("Sustained audio ring underruns (Worker missed frame deadlines)");
+        // Keep Tier 1 primed flag reset while dormant so re-entry primes & dry-aligns cleanly
+        if (this.primed) {
+          this.inWrite = 0;
+          this.inRead = 0;
+          this.outWrite = 0;
+          this.outRead = 0;
+          this.metaWrite = 0;
+          this.metaRead = 0;
+          this.samplesIntoCurrentFrame = 0;
+          this.primed = false;
+          this.dryAligned = false;
+          this.quantaSinceWorkerReturn = 0;
         }
       }
 
+      // ------------------------------------------------------------------
+      // 3. Read Tier 2 true-stereo output (0% dry music bleed!)
+      // ------------------------------------------------------------------
+      let t2Valid = false;
+      if (needTier2 && this.spPrimed) {
+        const spAvail = this.spRingAvailable(this.spOutWrite, this.spOutRead);
+        if (spAvail >= len) {
+          if (this.spSamplesIntoMeta === 0 && this.spMetaAvailable() > 0) {
+            this.spCurInDb = this.spMetaInDb[this.spMetaRead];
+            this.spCurOutDb = this.spMetaOutDb[this.spMetaRead];
+            this.spCurBand = this.spMetaBand[this.spMetaRead];
+            this.spMetaRead = (this.spMetaRead + 1) % META_RING_SIZE;
+          }
+          let p = this.spOutRead;
+          for (let i = 0; i < len; i++) {
+            this.t2BufL[i] = this.spOutL[p];
+            this.t2BufR[i] = this.spOutR[p];
+            p = (p + 1) % SPLEETER_RING_FRAMES;
+          }
+          this.spOutRead = p;
+          this.spSamplesIntoMeta += len;
+          if (this.spSamplesIntoMeta >= SPLEETER_FRAME_SAMPLES) {
+            this.spSamplesIntoMeta -= SPLEETER_FRAME_SAMPLES;
+            if (this.spMetaAvailable() > 0) {
+              this.spCurInDb = this.spMetaInDb[this.spMetaRead];
+              this.spCurOutDb = this.spMetaOutDb[this.spMetaRead];
+              this.spCurBand = this.spMetaBand[this.spMetaRead];
+              this.spMetaRead = (this.spMetaRead + 1) % META_RING_SIZE;
+            }
+          }
+          t2Valid = true;
+        } else if (this.tierMix > 0.5) {
+          // Tier 2 underran -> crossfade gracefully back to Tier 1 if available, or conceal smoothly
+          this.spPrimed = false;
+          if (this.workerReady) {
+            this.beginTierFade(-1);
+          }
+        }
+      }
+
+      // ------------------------------------------------------------------
+      // 4. Advance Tier Crossfader & Handle Prebuffer / Underrun Concealment
+      // ------------------------------------------------------------------
+      if (!t1Valid && !t2Valid) {
+        if (this.primed) {
+          // Real Tier 1 underrun
+          this.totalUnderruns++;
+          this.consecutiveUnderruns++;
+          this.cleanQuantaSinceUnderrun = 0;
+
+          this.underrunQuantaRing[this.underrunRingIdx] = this.quantumCounter;
+          this.underrunRingIdx = (this.underrunRingIdx + 1) % this.underrunQuantaRing.length;
+          let recentUnderruns = 0;
+          for (let k = 0; k < this.underrunQuantaRing.length; k++) {
+            if (this.quantumCounter - this.underrunQuantaRing[k] <= 1875) {
+              recentUnderruns++;
+            }
+          }
+          if (recentUnderruns >= 3 && this.targetBufferFrames < this.maxBufferFrames) {
+            this.targetBufferFrames++;
+            this.underrunQuantaRing.fill(-999999);
+            this.primed = false;
+          }
+
+          if (!this.inUnderrunConceal) {
+            this.concealL = this.lastOutL;
+            this.concealR = this.lastOutR;
+            this.inUnderrunConceal = true;
+          }
+          this.recoveryFadeIdx = 0;
+
+          for (let i = 0; i < len; i++) {
+            this.concealL *= 0.96;
+            this.concealR *= 0.96;
+            this.lastOutL = this.concealL;
+            this.lastOutR = this.concealR;
+            outL[i] = this.concealL;
+            if (outR !== outL) outR[i] = this.concealR;
+          }
+
+          if (this.consecutiveUnderruns >= 15) {
+            this.tripStallWatchdog("Sustained audio ring underruns (Worker missed frame deadlines)");
+          }
+        } else {
+          outL.fill(0);
+          if (outR !== outL) outR.fill(0);
+        }
+        return true;
+      }
+
+      // Hold fade back to Tier 1 until Tier 1 has re-primed (~20 ms) so crossfade has zero silence gap
+      const canAdvanceFadeToT2 = this.tierFadeDir === 1 && t2Valid;
+      const canAdvanceFadeToT1 = this.tierFadeDir === -1 && t1Valid;
+
+      // Compute linked stereo pre-leveler RMS across blended quantum
+      let qSq = 0;
+      for (let i = 0; i < len; i++) {
+        if (canAdvanceFadeToT2) {
+          this.tierMix = TIER_RAMP[this.tierFadeIdx];
+          this.tierFadeIdx++;
+          if (this.tierFadeIdx >= TIER_CROSSFADE_SAMPLES) {
+            this.tierMix = 1.0;
+            this.tierFadeDir = 0;
+            this.activeTier = "tier2-spleeter";
+          }
+        } else if (canAdvanceFadeToT1) {
+          this.tierMix = 1.0 - TIER_RAMP[this.tierFadeIdx];
+          this.tierFadeIdx++;
+          if (this.tierFadeIdx >= TIER_CROSSFADE_SAMPLES) {
+            this.tierMix = 0.0;
+            this.tierFadeDir = 0;
+            this.activeTier = "tier1-df3";
+            if (this.desiredTier === "tier1-df3") {
+              this.teardownSpleeterPort();
+            }
+          }
+        }
+
+        const w2 = t2Valid ? (t1Valid ? this.tierMix : 1.0) : 0.0;
+        const w1 = 1.0 - w2;
+        const sL = (t1Valid ? this.t1BufL[i] * w1 : 0) + (t2Valid ? this.t2BufL[i] * w2 : 0);
+        const sR = (t1Valid ? this.t1BufR[i] * w1 : 0) + (t2Valid ? this.t2BufR[i] * w2 : 0);
+        this.t1BufL[i] = sL;
+        this.t1BufR[i] = sR;
+        qSq += 0.5 * (sL * sL + sR * sR);
+      }
+
+      const quantumRmsDb = 10 * Math.log10(qSq / len + 1e-12);
+      const useT2Meta = this.tierMix >= 0.5 && t2Valid;
+      const metaIn = useT2Meta ? this.spCurInDb : this.curInDb;
+      const metaOut = useT2Meta ? this.spCurOutDb : this.curOutDb;
+      const metaBand = useT2Meta ? this.spCurBand : this.curBand;
+
+      this.updateLevelerPerQuantum(quantumRmsDb, metaIn, metaOut, metaBand);
+
+      const targetLinearGain = Math.pow(
+        10,
+        (this.currentGainDb + this.wetTransitionGainDb) / 20
+      );
+      const gainStep = (targetLinearGain - this.currentLinearGain) / len;
+
+      // Apply identical linked stereo gain + soft-knee peak limiter (-1.5 dBFS) preserving stereo image
+      for (let i = 0; i < len; i++) {
+        this.currentLinearGain += gainStep;
+        const yL = softLimit(this.t1BufL[i] * this.currentLinearGain);
+        const yR = softLimit(this.t1BufR[i] * this.currentLinearGain);
+        this.lastOutL = yL;
+        this.lastOutR = yR;
+        outL[i] = yL;
+        if (outR !== outL) outR[i] = yR;
+      }
+
+      // ------------------------------------------------------------------
+      // 5. Periodic Telemetry Snapshot (~200 ms)
+      // ------------------------------------------------------------------
       this.telemetryQuanta++;
       if (this.telemetryQuanta >= 75) {
-        const avgFrameMs =
-          this.computeSamples > 0 ? this.computeSumMs / this.computeSamples : 0;
+        const isTier2 = this.activeTier === "tier2-spleeter" && this.tierMix >= 0.5;
+        const avgFrameMs = isTier2
+          ? this.spComputeMs
+          : this.computeSamples > 0
+          ? this.computeSumMs / this.computeSamples
+          : 0;
 
         if (this.gapCount > 0) {
           this.arrivalP50Ms = percentileFromRing(
@@ -841,17 +1314,19 @@
           );
         }
 
-        // Estimated pipeline delay: 10 ms framing + 30 ms DF3 lookahead + adaptive buffer + Side-Cut + compute
-        // (Unmeasured estimate only — physical wired clap test < 100 ms decides Gate 2)
-        const sideCutDelayMs = this.sideCutEnabled ? (STFT_HOP / sampleRate) * 1000 : 0;
-        const estimatedDeltaMs =
-          30.0 +
-          ((1 + this.targetBufferFrames) * this.frameLength / sampleRate) * 1000 +
-          sideCutDelayMs +
-          avgFrameMs;
+        const sideCutDelayMs = this.sideCutEnabled ? (SIDE_CUT_ALGO_DELAY / this.sr) * 1000 : 0;
+        const estimatedDeltaMs = isTier2
+          ? 743 + (this.spTargetPrebuffer / this.sr) * 1000
+          : (this.modelLookaheadSamples / this.sr) * 1000 +
+            (((1 + this.targetBufferFrames) * this.frameLength) / this.sr) * 1000 +
+            sideCutDelayMs +
+            avgFrameMs;
 
         this.port.postMessage({
           type: "telemetry",
+          activeTier: this.activeTier,
+          spleeterRtf: this.spRtf,
+          frameLength: this.frameLength,
           avgFrameMs,
           estimatedDeltaMs,
           arrivalP50Ms: this.arrivalP50Ms,
@@ -863,7 +1338,7 @@
           levelerRefDb: this.targetSpeechDb,
           levelerGainDb: this.currentGainDb,
           drmSilentInput: this.drmSilentInput,
-          runtimeLabel: "DeepFilterNet3 Worker WASM (48 kHz)",
+          runtimeLabel: this.runtimeLabel,
         });
 
         this.computeSumMs = 0;
@@ -875,5 +1350,10 @@
     }
   }
 
-  registerProcessor("kvl-df3-processor", KvlDf3WorkletProcessor);
+  if (typeof globalThis !== "undefined" && globalThis.__KVL_TEST_HOOK__) {
+    globalThis.__KVL_DF3_WORKLET_CLASS__ = KvlDf3WorkletProcessor;
+  }
+  if (typeof registerProcessor === "function") {
+    registerProcessor("kvl-df3-processor", KvlDf3WorkletProcessor);
+  }
 })();

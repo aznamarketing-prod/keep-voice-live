@@ -8,9 +8,19 @@ const copies = [
     label: 'DeepFilterNet3 WASM (libDF + weights)',
   },
   {
+    src: 'node_modules/onnxruntime-web/dist/ort.wasm.min.js',
+    dst: 'public/ort/ort.wasm.min.js',
+    label: 'ONNX Runtime WASM JS bundle',
+  },
+  {
     src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs',
     dst: 'public/ort/ort-wasm-simd-threaded.mjs',
     label: 'ONNX Runtime WASM loader',
+  },
+  {
+    src: 'node_modules/onnxruntime-web/dist/ort.wasm.bundle.min.mjs',
+    dst: 'public/ort/ort.wasm.bundle.min.mjs',
+    label: 'ONNX Runtime slim CPU WASM ESM bundle (zero dynamic mjs import)',
   },
   {
     src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',

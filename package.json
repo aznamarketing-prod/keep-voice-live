@@ -1,13 +1,14 @@
 {
   "name": "keep-voice-live",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.1.0",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite --port 3000 --host 0.0.0.0",
     "prebuild": "node scripts/sync-wasm.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:firefox": "node scripts/build-firefox-amo.mjs",
     "lint": "tsc --noEmit",
     "preview": "vite preview --port 3000 --host 0.0.0.0"
   },

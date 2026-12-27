@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web';
+import * as ort from 'onnxruntime-web/wasm';
 import { DeepFilter } from '@lofcz/deepfilternet-web';
 import type { Gate0ModelId, OnnxWeightState } from '../types';
 import { GATE0_MODELS } from './modelsCatalog';
@@ -7,7 +7,10 @@ import { GATE0_MODELS } from './modelsCatalog';
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
 if (typeof window !== 'undefined') {
-  ort.env.wasm.wasmPaths = '/ort/';
+  ort.env.wasm.wasmPaths = {
+    mjs: '/ort/ort-wasm-simd-threaded.mjs',
+    wasm: '/ort/ort-wasm-simd-threaded.wasm',
+  };
 }
 
 export interface NeuralRunOptions {
