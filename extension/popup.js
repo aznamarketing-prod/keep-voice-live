@@ -1,6 +1,5 @@
-// Keep Voice Live — Minimal MV3 Popup Controller (GPL-3.0-or-later)
-// Shared across desktop MV3 extension builds.
-// Runs the standard DeepFilterNet3 preset (45 dB, beta 0.005, 0% dry, steady leveler) in background.
+// Keep Voice Live v1.1.0 — Minimal MV3 Popup Controller (GPL-3.0-or-later)
+// Shared across desktop MV3 extension builds with strict browser-neutral UI copy.
 "use strict";
 
 const extApi = typeof browser !== "undefined" ? browser : chrome;
@@ -14,7 +13,13 @@ const primaryBtn = document.getElementById("primaryBtn");
 const offBtn = document.getElementById("offBtn");
 const bypassRow = document.getElementById("bypassRow");
 const bypassBtn = document.getElementById("bypassBtn");
+const modeLiveBtn = document.getElementById("modeLiveBtn");
+const modeMusicBtn = document.getElementById("modeMusicBtn");
+const modeLatencyMeta = document.getElementById("modeLatencyMeta");
+const modeHint = document.getElementById("modeHint");
+const sideCutCard = document.getElementById("sideCutCard");
 const sideCutToggle = document.getElementById("sideCutToggle");
+const sideCutHint = document.getElementById("sideCutHint");
 const errBox = document.getElementById("errBox");
 
 let latestState = {
@@ -25,6 +30,10 @@ let latestState = {
   capturedTabTitle: "",
   currentActiveTabId: null,
   sideCutEnabled: true,
+  processingMode: "live",
+  activeTier: "tier1-df3",
+  modelCacheState: "idle",
+  modelDownloadPct: 0,
   workerStallTripped: false,
   watchdogReason: null,
   drmSilentInput: false,
@@ -39,11 +48,47 @@ function truncateCodePoints(str, maxLen) {
   return `${chars.slice(0, maxLen).join("")}…`;
 }
 
+function renderModeControls(s) {
+  const isMusicMode = s.processingMode === "music";
+  const tier2Active = s.active && s.activeTier === "tier2-spleeter" && !s.bypass;
+
+  modeLiveBtn.classList.toggle("active", !isMusicMode);
+  modeLiveBtn.setAttribute("aria-pressed", String(!isMusicMode));
+  modeMusicBtn.classList.toggle("active", isMusicMode);
+  modeMusicBtn.setAttribute("aria-pressed", String(isMusicMode));
+
+  if (!isMusicMode) {
+    modeLatencyMeta.textContent = "<40 ms";
+    modeHint.textContent =
+      "Instant natural voice clarity for live streams, calls, and everyday videos.";
+  } else if (s.modelCacheState === "downloading") {
+    modeLatencyMeta.textContent = `${s.modelDownloadPct || 0}%`;
+    modeHint.textContent = `Caching local music model (${s.modelDownloadPct || 0}%) · Zero-Lag active meanwhile.`;
+  } else if (s.modelCacheState === "verifying") {
+    modeLatencyMeta.textContent = "SHA-256";
+    modeHint.textContent = "Verifying local music model checksum before switching…";
+  } else if (tier2Active) {
+    modeLatencyMeta.textContent = "Stereo · ~0.7s";
+    modeHint.textContent =
+      "Dual-stem neural music separator active (true stereo vocals, zero dry bleed).";
+  } else {
+    modeLatencyMeta.textContent = "~0.7s buffer";
+    modeHint.textContent =
+      "Deep neural music removal for videos (~20 MB one-time local cache).";
+  }
+
+  sideCutToggle.checked = s.sideCutEnabled !== false;
+  sideCutCard.classList.toggle("superseded", tier2Active);
+  sideCutHint.textContent = tier2Active
+    ? "Superseded while Heavy Music stereo separator is active."
+    : "Extra 1024-pt stereo reduction for wide background music. Turn off for stereo interviews.";
+}
+
 function renderState(state) {
   latestState = { ...latestState, ...state };
   const s = latestState;
 
-  sideCutToggle.checked = s.sideCutEnabled !== false;
+  renderModeControls(s);
 
   const tabMismatch =
     s.active &&
@@ -87,10 +132,18 @@ function renderState(state) {
     }
     bypassRow.style.display = "none";
   } else {
-    statusBadge.textContent = s.bypass ? "BYPASSED" : "ON";
+    statusBadge.textContent = s.bypass
+      ? "BYPASSED"
+      : s.activeTier === "tier2-spleeter"
+      ? "ON · MUSIC"
+      : "ON";
     statusBadge.className = s.bypass ? "badge bypass" : "badge on";
     statusCard.style.display = "block";
-    statusLabel.textContent = s.bypass ? "Bypassed (original audio) on:" : "Filtering voice on:";
+    statusLabel.textContent = s.bypass
+      ? "Bypassed (original audio) on:"
+      : s.activeTier === "tier2-spleeter"
+      ? "Separating vocals from music on:"
+      : "Filtering voice on:";
     tabName.textContent = truncateCodePoints(s.capturedTabTitle || `Tab #${s.tabId}`, 38);
 
     if (tabMismatch) {
@@ -150,6 +203,22 @@ offBtn.addEventListener("click", () => {
 
 bypassBtn.addEventListener("click", () => {
   void extApi.runtime.sendMessage({ type: "SET_BYPASS", bypass: !latestState.bypass });
+});
+
+modeLiveBtn.addEventListener("click", () => {
+  if (latestState.processingMode === "live") return;
+  void extApi.runtime.sendMessage({
+    type: "SET_CONFIG",
+    processingMode: "live",
+  });
+});
+
+modeMusicBtn.addEventListener("click", () => {
+  if (latestState.processingMode === "music") return;
+  void extApi.runtime.sendMessage({
+    type: "SET_CONFIG",
+    processingMode: "music",
+  });
 });
 
 sideCutToggle.addEventListener("change", () => {

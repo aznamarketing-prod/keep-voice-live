@@ -18,6 +18,11 @@ const copies = [
     label: 'ONNX Runtime WASM loader',
   },
   {
+    src: 'node_modules/onnxruntime-web/dist/ort.wasm.bundle.min.mjs',
+    dst: 'public/ort/ort.wasm.bundle.min.mjs',
+    label: 'ONNX Runtime slim CPU WASM ESM bundle (zero dynamic mjs import)',
+  },
+  {
     src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',
     dst: 'public/ort/ort-wasm-simd-threaded.wasm',
     label: 'ONNX Runtime WASM binary',

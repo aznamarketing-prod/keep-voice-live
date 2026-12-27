@@ -1,25 +1,26 @@
-// Keep Voice Live — MV3 Background Service Worker (GPL-3.0-or-later)
+// Keep Voice Live v1.1.0 — MV3 Background Service Worker (GPL-3.0-or-later)
 // Minimal permissions: activeTab, tabCapture, offscreen (reasons: ['USER_MEDIA', 'WORKERS']), storage.
-// Persistent storage saves only the local Music Side-Cut preference on user action.
-// Ephemeral session state (including transient capturedTabTitle for popup display) lives in chrome.storage.session
-// and streams to the popup over a runtime.Port only while the popup is open.
+// Persistent storage saves only local user preferences (Music Side-Cut and Processing Mode).
+// Ephemeral session state lives in chrome.storage.session and streams to the popup while open.
 
 const OFFSCREEN_PATH = 'offscreen.html';
 
-const SETTINGS_VERSION = 5;
+const SETTINGS_VERSION = 6;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   sideCutEnabled: true,
+  processingMode: 'live', // 'live' (Tier 1 Zero-Lag DF3) | 'music' (Tier 2 Heavy Music ONNX)
 };
 
-// Locked DeepFilterNet3 production preset (48 kHz Worker WASM)
+// Retuned Tier 1 DeepFilterNet3 production preset (48 kHz Worker WASM):
+// 20 dB ceiling + 0.0 post-filter + 10% phase-aligned dry Mid blend + smooth -4.5 dB pause dip
 const DF3_PRESET = {
-  attenuationLimit: 45,
-  postFilterBeta: 0.005,
-  smoothTransitionsEnabled: false,
+  attenuationLimit: 20,
+  postFilterBeta: 0.0,
+  smoothTransitionsEnabled: true,
   levelerEnabled: true,
-  dryBlendPct: 0,
+  dryBlendPct: 10,
 };
 
 const DEFAULT_SESSION = {
@@ -28,6 +29,11 @@ const DEFAULT_SESSION = {
   tabId: null,
   capturedTabTitle: '',
   runtimeLabel: 'Idle',
+  activeTier: 'tier1-df3',
+  modelCacheState: 'idle',
+  modelDownloadPct: 0,
+  spleeterRtf: 0,
+  noticeText: null,
   frameLength: 480,
   sampleRate: null,
   sampleRateMismatch: false,
@@ -50,6 +56,10 @@ const DEFAULT_SESSION = {
 
 const telemetryPorts = new Set();
 
+function normalizeMode(val) {
+  return val === 'music' ? 'music' : 'live';
+}
+
 function broadcastSnapshot(snapshot) {
   for (const port of telemetryPorts) {
     try {
@@ -66,6 +76,7 @@ async function getSettings() {
     const migrated = {
       settingsVersion: SETTINGS_VERSION,
       sideCutEnabled: typeof stored.sideCutEnabled === 'boolean' ? stored.sideCutEnabled : true,
+      processingMode: normalizeMode(stored.processingMode),
     };
     await chrome.storage.local.clear();
     await chrome.storage.local.set(migrated);
@@ -74,6 +85,7 @@ async function getSettings() {
   return {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled: typeof stored.sideCutEnabled === 'boolean' ? stored.sideCutEnabled : true,
+    processingMode: normalizeMode(stored.processingMode),
   };
 }
 
@@ -83,6 +95,8 @@ async function saveSettings(patch) {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled:
       typeof patch.sideCutEnabled === 'boolean' ? patch.sideCutEnabled : cur.sideCutEnabled,
+    processingMode:
+      patch.processingMode !== undefined ? normalizeMode(patch.processingMode) : cur.processingMode,
   };
   await chrome.storage.local.set(next);
   return next;
@@ -144,7 +158,7 @@ async function ensureOffscreenDocument() {
     url: OFFSCREEN_PATH,
     reasons: ['USER_MEDIA', 'WORKERS'],
     justification:
-      'Capture the active tab audio stream via tabCapture and run the local single-threaded DeepFilterNet3 WebAssembly worker and AudioWorklet.',
+      'Capture the active tab audio stream via tabCapture and run the local single-threaded DeepFilterNet3 and Spleeter ONNX WebAssembly workers and AudioWorklet.',
   });
 }
 
@@ -181,6 +195,11 @@ async function startCaptureOnActiveTab() {
     tabId: tab.id,
     capturedTabTitle: tab.title || `Tab #${tab.id}`,
     runtimeLabel: 'Starting DeepFilterNet3 Worker WASM...',
+    activeTier: 'tier1-df3',
+    modelCacheState: settings.processingMode === 'music' ? 'checking' : 'idle',
+    modelDownloadPct: 0,
+    spleeterRtf: 0,
+    noticeText: null,
     frameLength: 480,
     avgFrameMs: 0,
     estimatedDeltaMs: 0,
@@ -204,6 +223,7 @@ async function startCaptureOnActiveTab() {
     streamId,
     bypass: false,
     sideCutEnabled: settings.sideCutEnabled,
+    processingMode: settings.processingMode,
     smoothTransitionsEnabled: DF3_PRESET.smoothTransitionsEnabled,
     attenuationLimit: DF3_PRESET.attenuationLimit,
     postFilterBeta: DF3_PRESET.postFilterBeta,
@@ -282,29 +302,65 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.sideCutEnabled === 'boolean') {
           patch.sideCutEnabled = msg.sideCutEnabled;
         }
-        await saveSettings(patch);
+        if (typeof msg.processingMode === 'string') {
+          patch.processingMode = normalizeMode(msg.processingMode);
+        }
+        const saved = await saveSettings(patch);
+        if (patch.processingMode === 'live') {
+          await updateSession({
+            activeTier: 'tier1-df3',
+            modelCacheState: 'idle',
+            modelDownloadPct: 0,
+            noticeText: null,
+          });
+        } else if (patch.processingMode === 'music') {
+          const curSess = await getSession();
+          if (curSess.active) {
+            await updateSession({
+              modelCacheState: 'checking',
+              noticeText: null,
+            });
+          }
+        }
         if (telemetryPorts.size > 0) {
           broadcastSnapshot(await getFullSnapshot());
         }
         try {
           await chrome.runtime.sendMessage({
             type: 'OFFSCREEN_CONFIG',
-            ...patch,
+            sideCutEnabled: saved.sideCutEnabled,
+            processingMode: saved.processingMode,
           });
         } catch {
           // Not active yet
         }
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_STATUS') {
-        await updateSession({
+        const patch = {
           runtimeLabel: msg.runtimeLabel || 'Active',
           sampleRate: msg.sampleRate ?? null,
           sampleRateMismatch: Boolean(msg.sampleRateMismatch),
           lastError: msg.lastError ?? null,
+        };
+        if (typeof msg.activeTier === 'string') patch.activeTier = msg.activeTier;
+        if (typeof msg.modelCacheState === 'string') patch.modelCacheState = msg.modelCacheState;
+        if (typeof msg.modelDownloadPct === 'number') patch.modelDownloadPct = msg.modelDownloadPct;
+        if ('noticeText' in msg) patch.noticeText = msg.noticeText;
+        await updateSession(patch);
+        sendResponse({ ok: true });
+      } else if (msg.type === 'OFFSCREEN_MODEL_PROGRESS') {
+        await updateSession({
+          modelCacheState: msg.modelCacheState || 'downloading',
+          modelDownloadPct: typeof msg.modelDownloadPct === 'number' ? msg.modelDownloadPct : 0,
+          ...(msg.noticeText !== undefined ? { noticeText: msg.noticeText } : {}),
+          ...(msg.activeTier ? { activeTier: msg.activeTier } : {}),
+          ...(msg.runtimeLabel ? { runtimeLabel: msg.runtimeLabel } : {}),
         });
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
         await updateSession({
+          activeTier: msg.activeTier || 'tier1-df3',
+          spleeterRtf: msg.spleeterRtf ?? 0,
           frameLength: msg.frameLength ?? 480,
           avgFrameMs: msg.avgFrameMs,
           estimatedDeltaMs: msg.estimatedDeltaMs,

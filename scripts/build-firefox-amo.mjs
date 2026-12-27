@@ -5,6 +5,10 @@ import path from 'node:path';
 
 const EXPECTED_DF3_SHA256 =
   '596034b83a03b546f33daa14b791bcdb59655cb3a07053ac39ddb0ba42c52fa4';
+const EXPECTED_ORT_BUNDLE_MJS_SHA256 =
+  '51bd7168175767324ab0acfcfc4ca94a096a3826e3ebac9ccc4f195eb865f8dd';
+const EXPECTED_ORT_WASM_SHA256 =
+  '4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d';
 
 const ROOT = process.cwd();
 const OUT_DIR = path.join(ROOT, 'dist-extension-firefox');
@@ -32,16 +36,26 @@ function copyDir(src, dst) {
   }
 }
 
-// 1. Validate unminified Firefox & shared JS files
+function resolveInstalledOrPublic(npmRel, publicRel, label) {
+  const npmPath = path.join(ROOT, npmRel);
+  const pubPath = path.join(ROOT, publicRel);
+  const resolved = fs.existsSync(npmPath) ? npmPath : pubPath;
+  assert(fs.existsSync(resolved), `${label} not found. Run "npm install" first.`);
+  return resolved;
+}
+
+// 1. Validate unminified Firefox & shared JS files (classic + module scripts)
 const jsFiles = [
   ...fs
     .readdirSync(path.join(ROOT, 'extension-firefox'))
     .filter((f) => f.endsWith('.js'))
     .map((f) => path.join(ROOT, 'extension-firefox', f)),
   path.join(ROOT, 'extension', 'popup.js'),
+  path.join(ROOT, 'extension', 'model-cache.js'),
   path.join(ROOT, 'extension', 'df3-worker.js'),
   path.join(ROOT, 'extension', 'df3-worklet.js'),
   path.join(ROOT, 'extension', 'kvl-worklet.js'),
+  path.join(ROOT, 'extension', 'spleeter-worker.js'),
 ];
 
 for (const file of jsFiles) {
@@ -61,10 +75,11 @@ assert(!m.host_permissions || m.host_permissions.length === 0, 'host_permissions
 assert(
   m.background &&
     Array.isArray(m.background.scripts) &&
+    m.background.scripts.includes('model-cache.js') &&
     m.background.scripts.includes('background.js') &&
     m.background.persistent !== true &&
     !m.background.service_worker,
-  'Firefox MV3 must use non-persistent background.scripts event page'
+  'Firefox MV3 must use non-persistent background.scripts event page with model-cache.js + background.js'
 );
 
 const gecko = m.browser_specific_settings?.gecko;
@@ -81,20 +96,21 @@ assert(
   'extension_pages CSP must include wasm-unsafe-eval'
 );
 
-// 3. Locate DeepFilterNet3 WASM from npm package (or synced public/models) and verify SHA-256
-const npmWasm = path.join(
-  ROOT,
-  'node_modules',
-  '@lofcz',
-  'deepfilternet-web',
-  'dist',
-  'df_bg.wasm'
+// 3. Locate DeepFilterNet3 WASM + slim CPU ORT WASM runtime and verify exact SHA-256 digests
+const wasmSrc = resolveInstalledOrPublic(
+  'node_modules/@lofcz/deepfilternet-web/dist/df_bg.wasm',
+  'public/models/df_bg.wasm',
+  'DeepFilterNet3 df_bg.wasm'
 );
-const publicWasm = path.join(ROOT, 'public', 'models', 'df_bg.wasm');
-const wasmSrc = fs.existsSync(npmWasm) ? npmWasm : publicWasm;
-assert(
-  fs.existsSync(wasmSrc),
-  'DeepFilterNet3 df_bg.wasm not found. Run "npm install" first.'
+const ortBundleSrc = resolveInstalledOrPublic(
+  'node_modules/onnxruntime-web/dist/ort.wasm.bundle.min.mjs',
+  'public/ort/ort.wasm.bundle.min.mjs',
+  'ONNX Runtime slim CPU bundle ort.wasm.bundle.min.mjs'
+);
+const ortWasmSrc = resolveInstalledOrPublic(
+  'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',
+  'public/ort/ort-wasm-simd-threaded.wasm',
+  'ONNX Runtime CPU SIMD binary ort-wasm-simd-threaded.wasm'
 );
 
 const wasmHash = sha256File(wasmSrc);
@@ -103,9 +119,22 @@ assert(
   `df_bg.wasm SHA-256 mismatch: expected ${EXPECTED_DF3_SHA256}, got ${wasmHash}`
 );
 
-// 4. Assemble reproducible dist-extension-firefox/ output
+const ortBundleHash = sha256File(ortBundleSrc);
+assert(
+  ortBundleHash === EXPECTED_ORT_BUNDLE_MJS_SHA256,
+  `ort.wasm.bundle.min.mjs SHA-256 mismatch: expected ${EXPECTED_ORT_BUNDLE_MJS_SHA256}, got ${ortBundleHash}`
+);
+
+const ortWasmHash = sha256File(ortWasmSrc);
+assert(
+  ortWasmHash === EXPECTED_ORT_WASM_SHA256,
+  `ort-wasm-simd-threaded.wasm SHA-256 mismatch: expected ${EXPECTED_ORT_WASM_SHA256}, got ${ortWasmHash}`
+);
+
+// 4. Assemble reproducible dist-extension-firefox/ output (zero .onnx weight files bundled)
 fs.rmSync(OUT_DIR, { recursive: true, force: true });
 fs.mkdirSync(path.join(OUT_DIR, 'models'), { recursive: true });
+fs.mkdirSync(path.join(OUT_DIR, 'ort'), { recursive: true });
 fs.mkdirSync(path.join(OUT_DIR, 'icons'), { recursive: true });
 
 copyDir(path.join(ROOT, 'extension-firefox'), OUT_DIR);
@@ -114,9 +143,11 @@ copyDir(path.join(ROOT, 'extension', 'icons'), path.join(OUT_DIR, 'icons'));
 for (const sharedFile of [
   'popup.html',
   'popup.js',
+  'model-cache.js',
   'df3-worker.js',
   'df3-worklet.js',
   'kvl-worklet.js',
+  'spleeter-worker.js',
 ]) {
   fs.copyFileSync(
     path.join(ROOT, 'extension', sharedFile),
@@ -130,7 +161,9 @@ fs.copyFileSync(
   path.join(OUT_DIR, 'THIRD_PARTY_NOTICES.md')
 );
 fs.copyFileSync(wasmSrc, path.join(OUT_DIR, 'models', 'df_bg.wasm'));
+fs.copyFileSync(ortBundleSrc, path.join(OUT_DIR, 'ort', 'ort.wasm.bundle.min.mjs'));
+fs.copyFileSync(ortWasmSrc, path.join(OUT_DIR, 'ort', 'ort-wasm-simd-threaded.wasm'));
 
 console.log(
-  `Built Firefox 140+ MV3 extension in dist-extension-firefox/ (df_bg.wasm sha256=${wasmHash})`
+  `Built Firefox 140+ MV3 v1.1.0 extension in dist-extension-firefox/ (df_bg=${wasmHash.slice(0, 12)}…, ort=${ortWasmHash.slice(0, 12)}…)`
 );

@@ -12,6 +12,7 @@
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f8fafc;
         color: #0f172a;
+        font-variant-numeric: tabular-nums;
       }
       .header {
         display: flex;
@@ -43,6 +44,7 @@
         border-radius: 5px;
         background: #e2e8f0;
         color: #475569;
+        white-space: nowrap;
       }
       .badge.on {
         background: #dcfce7;
@@ -79,6 +81,7 @@
         font-size: 11px;
         color: #b45309;
         font-weight: 600;
+        line-height: 1.35;
       }
       .row {
         display: flex;
@@ -95,6 +98,8 @@
         background: #ffffff;
         color: #0f172a;
         cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
       }
       button.primary {
         background: #2563eb;
@@ -115,6 +120,55 @@
         opacity: 0.45;
         cursor: default;
       }
+      .mode-group {
+        margin-bottom: 10px;
+      }
+      .mode-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #475569;
+        font-weight: 600;
+        margin-bottom: 5px;
+      }
+      .mode-tier-meta {
+        font-weight: 400;
+        color: #64748b;
+      }
+      .segmented {
+        display: flex;
+        gap: 3px;
+        padding: 3px;
+        background: #e2e8f0;
+        border-radius: 8px;
+      }
+      .seg-btn {
+        flex: 1;
+        padding: 6px 8px;
+        font-size: 11.5px;
+        font-weight: 600;
+        border-radius: 5px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #475569;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .seg-btn:hover {
+        color: #0f172a;
+      }
+      .seg-btn.active {
+        background: #ffffff;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
+      .mode-hint {
+        font-size: 11px;
+        color: #64748b;
+        margin-top: 5px;
+        line-height: 1.35;
+      }
       .toggle-card {
         display: flex;
         align-items: flex-start;
@@ -126,6 +180,9 @@
         font-size: 12px;
         color: #0f172a;
         cursor: pointer;
+      }
+      .toggle-card.superseded {
+        opacity: 0.72;
       }
       .hint {
         font-size: 11px;
@@ -204,11 +261,11 @@
       </div>
       <span id="statusBadge" class="badge">OFF</span>
     </div>
-    <p class="sub">100% local speech clarity · zero cloud</p>
+    <p class="sub">100% local speech clarity &middot; zero cloud</p>
 
     <div class="status-card" id="statusCard" style="display: none;">
       <div id="statusLabel">Filtering audio on:</div>
-      <div class="tab-name" id="tabName">—</div>
+      <div class="tab-name" id="tabName">&mdash;</div>
       <div class="notice" id="noticeBox" style="display: none;"></div>
     </div>
 
@@ -218,14 +275,34 @@
     </div>
 
     <div class="row" id="bypassRow" style="display: none;">
-      <button id="bypassBtn" type="button">Bypass: OFF (Hear Filtered)</button>
+      <button id="bypassBtn" type="button">Bypass: OFF (Filtered)</button>
     </div>
 
-    <label class="toggle-card">
+    <div class="mode-group">
+      <div class="mode-header">
+        <span>Separation Mode</span>
+        <span class="mode-tier-meta" id="modeLatencyMeta">&lt;40 ms</span>
+      </div>
+      <div class="segmented" role="group" aria-label="Audio separation mode">
+        <button id="modeLiveBtn" class="seg-btn active" type="button" aria-pressed="true">
+          Zero-Lag Voice
+        </button>
+        <button id="modeMusicBtn" class="seg-btn" type="button" aria-pressed="false">
+          Heavy Music
+        </button>
+      </div>
+      <div class="mode-hint" id="modeHint">
+        Instant natural voice clarity for live streams, calls, and everyday videos.
+      </div>
+    </div>
+
+    <label class="toggle-card" id="sideCutCard">
       <input id="sideCutToggle" type="checkbox" checked />
       <div>
         <strong>Music Side-Cut</strong>
-        <div class="hint">Extra reduction for wide stereo background music. Turn off for stereo interviews.</div>
+        <div class="hint" id="sideCutHint">
+          Extra 1024-pt stereo reduction for wide background music in Zero-Lag mode.
+        </div>
       </div>
     </label>
 

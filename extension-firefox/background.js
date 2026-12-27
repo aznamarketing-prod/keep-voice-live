@@ -1,21 +1,27 @@
-// Keep Voice Live — Firefox 140+ MV3 Background Event Page & Local Audio Engine (GPL-3.0-or-later)
+// Keep Voice Live v1.1.0 — Firefox 140+ MV3 Background Event Page & Hybrid Audio Engine (GPL-3.0-or-later)
 // Runs inside moz-extension:// (immune to YouTube CSP & Trusted Types) with minimal permissions:
 // activeTab, scripting, storage (zero host_permissions / <all_urls>).
 // Receives 512-sample stereo Int16 PCM over runtime.Port from content-bridge.js and processes it
-// through DeepFilterNet3 Worker WASM (48 kHz) with automatic fallback to kvl-worklet.js.
+// through Tier 1 (Retuned DeepFilterNet3 48 kHz WASM + 1024-pt Stereo Side-Cut) or Tier 2
+// (Dual-Stem INT8 Spleeter ONNX Worker, T=128 stereo Wiener mask cached in IndexedDB).
 "use strict";
 
 const extApi = typeof browser !== "undefined" ? browser : chrome;
 
-const SETTINGS_VERSION = 5;
+const SETTINGS_VERSION = 6;
 
+// Retuned Tier 1 DeepFilterNet3 production preset (48 kHz Worker WASM):
+// 20 dB ceiling + 0.0 post-filter + 10% phase-aligned dry Mid blend + smooth -4.5 dB pause dip
 const DF3_PRESET = {
-  attenuationLimit: 45,
-  postFilterBeta: 0.005,
-  smoothTransitionsEnabled: false,
+  attenuationLimit: 20,
+  postFilterBeta: 0.0,
+  smoothTransitionsEnabled: true,
   levelerEnabled: true,
-  dryBlendPct: 0,
+  dryBlendPct: 10,
 };
+
+const TIER1_LABEL = "DeepFilterNet3 Worker WASM (48 kHz)";
+const TIER2_LABEL = "Spleeter Dual-Stem INT8 ONNX (Stereo)";
 
 const DEFAULT_SESSION = {
   active: false,
@@ -24,6 +30,10 @@ const DEFAULT_SESSION = {
   tabId: null,
   capturedTabTitle: "",
   runtimeLabel: "Idle",
+  activeTier: "tier1-df3",
+  modelCacheState: "idle",
+  modelDownloadPct: 0,
+  spleeterRtf: 0,
   frameLength: 480,
   sampleRate: null,
   sampleRateMismatch: false,
@@ -50,16 +60,21 @@ const telemetryPorts = new Set();
 let audioCtx = null;
 let feederNode = null;
 let workletNode = null;
-let activeWorker = null;
+let activeDf3Worker = null;
+let activeSpleeterWorker = null;
+let spleeterTerminateTimer = null;
+let spleeterTransitionSeq = 0;
+
 let compiledDf3Module = null;
+let cachedOrtWasmBytes = null;
 let workletModulesLoaded = new Set();
 
 let activeBridgePort = null;
 let activeBridgeTabId = null;
 let currentBypass = false;
 let currentSideCut = true;
+let currentProcessingMode = "live";
 
-// Spike telemetry counters (for empirical 1-day Firefox latency & sleep-recovery check)
 let spikeStats = {
   ipcChunks: 0,
   feederUnderruns: 0,
@@ -69,6 +84,10 @@ let spikeStats = {
 };
 
 let memorySession = { ...DEFAULT_SESSION };
+
+function normalizeMode(val) {
+  return val === "music" ? "music" : "live";
+}
 
 function broadcastSnapshot(snapshot) {
   for (const port of telemetryPorts) {
@@ -86,6 +105,7 @@ async function getSettings() {
     const migrated = {
       settingsVersion: SETTINGS_VERSION,
       sideCutEnabled: typeof stored.sideCutEnabled === "boolean" ? stored.sideCutEnabled : true,
+      processingMode: normalizeMode(stored.processingMode),
     };
     await extApi.storage.local.set(migrated);
     return migrated;
@@ -93,6 +113,7 @@ async function getSettings() {
   return {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled: typeof stored.sideCutEnabled === "boolean" ? stored.sideCutEnabled : true,
+    processingMode: normalizeMode(stored.processingMode),
   };
 }
 
@@ -102,9 +123,12 @@ async function saveSettings(patch) {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled:
       typeof patch.sideCutEnabled === "boolean" ? patch.sideCutEnabled : cur.sideCutEnabled,
+    processingMode:
+      patch.processingMode !== undefined ? normalizeMode(patch.processingMode) : cur.processingMode,
   };
   await extApi.storage.local.set(next);
   currentSideCut = next.sideCutEnabled;
+  currentProcessingMode = next.processingMode;
   return next;
 }
 
@@ -188,21 +212,223 @@ async function loadDf3WasmModule() {
   return compiledDf3Module;
 }
 
+async function loadOrtWasmBinaryCopy() {
+  if (!cachedOrtWasmBytes) {
+    const ortWasmUrl = extApi.runtime.getURL("ort/ort-wasm-simd-threaded.wasm");
+    const resp = await fetch(ortWasmUrl);
+    if (!resp.ok) {
+      throw new Error(`Bundled ONNX Runtime WASM missing (${resp.status}).`);
+    }
+    cachedOrtWasmBytes = await resp.arrayBuffer();
+  }
+  return cachedOrtWasmBytes.slice(0);
+}
+
 async function ensureWorkletModule(fileName) {
   if (!audioCtx || workletModulesLoaded.has(fileName)) return;
   await audioCtx.audioWorklet.addModule(extApi.runtime.getURL(fileName));
   workletModulesLoaded.add(fileName);
 }
 
-function teardownAudioPipeline() {
-  if (activeWorker) {
+function stopSpleeterWorker(immediate) {
+  spleeterTransitionSeq++;
+  if (spleeterTerminateTimer) {
+    clearTimeout(spleeterTerminateTimer);
+    spleeterTerminateTimer = null;
+  }
+  if (workletNode) {
     try {
-      activeWorker.postMessage({ type: "destroy" });
-      activeWorker.terminate();
+      workletNode.port.postMessage({
+        type: "detach-spleeter-port",
+        runtimeLabel: TIER1_LABEL,
+      });
+      workletNode.port.postMessage({ runtimeLabel: TIER1_LABEL });
     } catch {
       // ignore
     }
-    activeWorker = null;
+  }
+  if (!activeSpleeterWorker) return;
+  const workerToClose = activeSpleeterWorker;
+  activeSpleeterWorker = null;
+
+  const finalize = () => {
+    try {
+      workerToClose.postMessage({ type: "destroy" });
+      workerToClose.terminate();
+    } catch {
+      // ignore
+    }
+  };
+
+  if (immediate) {
+    finalize();
+  } else {
+    spleeterTerminateTimer = setTimeout(finalize, 85);
+  }
+}
+
+async function activateTier2SpleeterIfDesired() {
+  if (currentProcessingMode !== "music" || !audioCtx || !workletNode) return;
+  if (activeSpleeterWorker) return;
+
+  const mySeq = ++spleeterTransitionSeq;
+  const modelCache = globalThis.KvlModelCache;
+  if (!modelCache || typeof modelCache.ensureSpleeterModelsLoaded !== "function") {
+    await updateSession({
+      modelCacheState: "unavailable",
+      modelDownloadPct: 0,
+      activeTier: "tier1-df3",
+      runtimeLabel: TIER1_LABEL,
+      noticeText: "Music model cache unavailable — filtering with Zero-Lag mode.",
+    });
+    return;
+  }
+
+  let lastReportedPct = -1;
+  const cacheRes = await modelCache.ensureSpleeterModelsLoaded(({ state, pct }) => {
+    if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music") return;
+    if (pct !== lastReportedPct || state === "verifying" || state === "ready") {
+      lastReportedPct = pct;
+      const notice =
+        state === "verifying"
+          ? "Verifying music separation model SHA-256…"
+          : state === "downloading"
+          ? `Downloading music model · ${pct}% (Zero-Lag active)`
+          : null;
+      void updateSession({
+        modelCacheState: state,
+        modelDownloadPct: pct,
+        noticeText: notice,
+      });
+    }
+  });
+
+  if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
+    return;
+  }
+
+  if (!cacheRes.ok) {
+    await updateSession({
+      modelCacheState: "unavailable",
+      modelDownloadPct: 0,
+      activeTier: "tier1-df3",
+      runtimeLabel: TIER1_LABEL,
+      noticeText: cacheRes.userMessage || "Music model unavailable — filtering with Zero-Lag mode.",
+    });
+    return;
+  }
+
+  try {
+    const wasmBinary = await loadOrtWasmBinaryCopy();
+    if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
+      return;
+    }
+
+    const vocalsCopy = cacheRes.vocalsBytes.slice(0);
+    const accompCopy = cacheRes.accompanimentBytes.slice(0);
+
+    const channel = new MessageChannel();
+    const spWorker = new Worker(extApi.runtime.getURL("spleeter-worker.js"), {
+      type: "module",
+    });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Music Separation ONNX Worker warmup timed out")),
+        20000
+      );
+      spWorker.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "ready") {
+          clearTimeout(timer);
+          resolve(msg);
+        } else if (msg.type === "init-error") {
+          clearTimeout(timer);
+          reject(new Error(msg.error || "Spleeter ONNX init failed"));
+        }
+      };
+      spWorker.onerror = (e) => {
+        clearTimeout(timer);
+        reject(new Error(e.message || "Spleeter Worker script error"));
+      };
+
+      spWorker.postMessage(
+        {
+          type: "init",
+          wasmBinary,
+          vocalsBytes: vocalsCopy,
+          accompanimentBytes: accompCopy,
+          timeFrames: cacheRes.timeFrames,
+          strideFrames: cacheRes.strideFrames,
+          lookaheadFrames: cacheRes.lookaheadFrames,
+          port: channel.port2,
+        },
+        [channel.port2, wasmBinary, vocalsCopy, accompCopy]
+      );
+    });
+
+    if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
+      try {
+        spWorker.postMessage({ type: "destroy" });
+        spWorker.terminate();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    spWorker.onmessage = (ev) => {
+      const msg = ev.data || {};
+      if (msg.type === "rtf-overload" || msg.type === "worker-fatal") {
+        stopSpleeterWorker(false);
+        void updateSession({
+          modelCacheState: "ready",
+          modelDownloadPct: 100,
+          activeTier: "tier1-df3",
+          runtimeLabel: TIER1_LABEL,
+          noticeText:
+            msg.type === "rtf-overload"
+              ? "Switched to Zero-Lag mode to prevent audio stutter on this device."
+              : "Music separator restarted in Zero-Lag mode.",
+        });
+      }
+    };
+
+    activeSpleeterWorker = spWorker;
+    workletNode.port.postMessage({ runtimeLabel: TIER2_LABEL });
+    workletNode.port.postMessage({ type: "attach-spleeter-port", port: channel.port1 }, [
+      channel.port1,
+    ]);
+
+    await updateSession({
+      modelCacheState: "ready",
+      modelDownloadPct: 100,
+      activeTier: "tier2-spleeter",
+      runtimeLabel: TIER2_LABEL,
+      noticeText: null,
+    });
+  } catch {
+    stopSpleeterWorker(true);
+    await updateSession({
+      modelCacheState: "unavailable",
+      modelDownloadPct: 0,
+      activeTier: "tier1-df3",
+      runtimeLabel: TIER1_LABEL,
+      noticeText: "Heavy Music mode could not start — filtering with Zero-Lag mode.",
+    });
+  }
+}
+
+function teardownAudioPipeline() {
+  stopSpleeterWorker(true);
+  if (activeDf3Worker) {
+    try {
+      activeDf3Worker.postMessage({ type: "destroy" });
+      activeDf3Worker.terminate();
+    } catch {
+      // ignore
+    }
+    activeDf3Worker = null;
   }
   if (feederNode) {
     try {
@@ -235,6 +461,7 @@ async function startAudioPipeline(inputSampleRate) {
   teardownAudioPipeline();
   const settings = await getSettings();
   currentSideCut = settings.sideCutEnabled;
+  currentProcessingMode = settings.processingMode;
 
   const targetSr = inputSampleRate === 48000 ? 48000 : 48000;
   audioCtx = new AudioContext({ sampleRate: targetSr, latencyHint: "interactive" });
@@ -261,6 +488,7 @@ async function startAudioPipeline(inputSampleRate) {
   };
 
   let activeRuntimeLabel = "Causal Stereo M/S DSP (Fallback)";
+  let df3Succeeded = false;
 
   try {
     const wasmModule = await loadDf3WasmModule();
@@ -300,8 +528,8 @@ async function startAudioPipeline(inputSampleRate) {
       );
     });
 
-    activeWorker = worker;
-    activeRuntimeLabel = "DeepFilterNet3 Worker WASM (48 kHz)";
+    activeDf3Worker = worker;
+    activeRuntimeLabel = TIER1_LABEL;
     workletNode = new AudioWorkletNode(audioCtx, "kvl-df3-processor", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -320,14 +548,15 @@ async function startAudioPipeline(inputSampleRate) {
     workletNode.port.postMessage({ type: "attach-worker-port", port: channel.port1 }, [
       channel.port1,
     ]);
+    df3Succeeded = true;
   } catch (err) {
-    if (activeWorker) {
+    if (activeDf3Worker) {
       try {
-        activeWorker.terminate();
+        activeDf3Worker.terminate();
       } catch {
         // ignore
       }
-      activeWorker = null;
+      activeDf3Worker = null;
     }
     await ensureWorkletModule("kvl-worklet.js");
     workletNode = new AudioWorkletNode(audioCtx, "kvl-single-thread-processor", {
@@ -340,6 +569,7 @@ async function startAudioPipeline(inputSampleRate) {
     });
     await updateSession({
       runtimeLabel: "Causal Stereo M/S DSP (Fallback)",
+      activeTier: "fallback-ms",
       lastError: err instanceof Error ? err.message : "DeepFilterNet3 Worker fallback active",
     });
   }
@@ -350,8 +580,10 @@ async function startAudioPipeline(inputSampleRate) {
       const now = Date.now();
       if (now - spikeStats.lastLogMs >= 10000) {
         spikeStats.lastLogMs = now;
-        console.info("[KeepVoiceLive Firefox Spike]", {
+        console.info("[KeepVoiceLive Firefox v1.1]", {
           runtime: data.runtimeLabel || activeRuntimeLabel,
+          activeTier: data.activeTier || "tier1-df3",
+          spleeterRtf: Number((data.spleeterRtf || 0).toFixed(2)),
           avgFrameMs: Number((data.avgFrameMs || 0).toFixed(2)),
           estimatedDeltaMs: Number((data.estimatedDeltaMs || 0).toFixed(1)),
           df3Underruns: data.underrunCount || 0,
@@ -362,6 +594,8 @@ async function startAudioPipeline(inputSampleRate) {
         });
       }
       void updateSession({
+        activeTier: data.activeTier || "tier1-df3",
+        spleeterRtf: data.spleeterRtf ?? 0,
         frameLength: data.frameLength || 480,
         avgFrameMs: data.avgFrameMs || 0,
         estimatedDeltaMs: data.estimatedDeltaMs || 0,
@@ -379,6 +613,15 @@ async function startAudioPipeline(inputSampleRate) {
         sampleRateMismatch: srMismatch,
         runtimeLabel: data.runtimeLabel || activeRuntimeLabel,
       });
+    } else if (data.type === "spleeter-fallback") {
+      stopSpleeterWorker(false);
+      void updateSession({
+        modelCacheState: "ready",
+        modelDownloadPct: 100,
+        activeTier: "tier1-df3",
+        runtimeLabel: TIER1_LABEL,
+        noticeText: data.reason || "Switched to Zero-Lag mode to prevent audio stutter.",
+      });
     } else if (data.type === "watchdog-tripped") {
       currentBypass = true;
       void updateSession({
@@ -394,10 +637,15 @@ async function startAudioPipeline(inputSampleRate) {
 
   await updateSession({
     runtimeLabel: activeRuntimeLabel,
+    activeTier: df3Succeeded ? "tier1-df3" : "fallback-ms",
     sampleRate: sr,
     sampleRateMismatch: srMismatch,
     lastError: null,
   });
+
+  if (df3Succeeded && currentProcessingMode === "music") {
+    void activateTier2SpleeterIfDesired();
+  }
 }
 
 async function stopActiveCapture() {
@@ -439,13 +687,13 @@ async function startCaptureOnActiveTab() {
       active: false,
       pickerActive: false,
       capturedTabTitle: tab.title || "Restricted Tab",
-      noticeText: "Browser system pages and add-on stores cannot be filtered. Open a video or audio tab and try again.",
+      noticeText:
+        "Browser system pages and add-on stores cannot be filtered. Open a video or audio tab and try again.",
       lastError: null,
     });
     return false;
   }
 
-  // Stop any previous tab capture first
   if (activeBridgeTabId !== null && activeBridgeTabId !== tab.id) {
     await stopActiveCapture();
   }
@@ -511,7 +759,6 @@ async function startCaptureOnActiveTab() {
     return Boolean(resp && resp.ok);
   }
 
-  // Multiple players detected -> trigger Point-and-Pick teal highlight prompt
   await updateSession({
     active: false,
     pickerActive: true,
@@ -593,13 +840,18 @@ extApi.runtime.onConnect.addListener((port) => {
             } else {
               currentBypass = false;
             }
+            const settings = await getSettings();
             await updateSession({
               active: true,
               pickerActive: false,
               bypass: currentBypass,
               tabId,
-              capturedTabTitle: tabTitle || msg.pageTitle || (tabId ? `Tab #${tabId}` : "Active Tab"),
+              capturedTabTitle:
+                tabTitle || msg.pageTitle || (tabId ? `Tab #${tabId}` : "Active Tab"),
               runtimeLabel: "Starting DeepFilterNet3 Worker WASM...",
+              activeTier: "tier1-df3",
+              modelCacheState: settings.processingMode === "music" ? "checking" : "idle",
+              modelDownloadPct: 0,
               streamTrackState: "live",
               noticeText: null,
               lastError: null,
@@ -624,7 +876,6 @@ extApi.runtime.onConnect.addListener((port) => {
         })();
       } else if (msg.type === "pcm" && msg.pcm && feederNode) {
         spikeStats.ipcChunks++;
-        // Cross-realm safe buffer extraction for 2 KB Int16Array PCM chunks over Firefox runtime.Port
         let buf = null;
         if (ArrayBuffer.isView(msg.pcm)) {
           buf = msg.pcm.buffer.slice(msg.pcm.byteOffset, msg.pcm.byteOffset + msg.pcm.byteLength);
@@ -712,8 +963,30 @@ extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (typeof msg.sideCutEnabled === "boolean") {
           patch.sideCutEnabled = msg.sideCutEnabled;
         }
+        if (typeof msg.processingMode === "string") {
+          patch.processingMode = normalizeMode(msg.processingMode);
+        }
+        const prevMode = currentProcessingMode;
         const next = await saveSettings(patch);
-        workletNode?.port.postMessage({ sideCutEnabled: next.sideCutEnabled });
+        if (typeof patch.sideCutEnabled === "boolean") {
+          workletNode?.port.postMessage({ sideCutEnabled: next.sideCutEnabled });
+        }
+        if (next.processingMode !== prevMode) {
+          if (next.processingMode === "music") {
+            if (audioCtx && workletNode) {
+              await updateSession({ modelCacheState: "checking", noticeText: null });
+              void activateTier2SpleeterIfDesired();
+            }
+          } else {
+            stopSpleeterWorker(false);
+            await updateSession({
+              activeTier: "tier1-df3",
+              modelCacheState: "idle",
+              modelDownloadPct: 0,
+              noticeText: null,
+            });
+          }
+        }
         if (telemetryPorts.size > 0) {
           broadcastSnapshot(await getFullSnapshot());
         }

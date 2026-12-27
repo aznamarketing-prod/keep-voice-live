@@ -24,7 +24,7 @@ import {
 type ActiveTab = 'harness' | 'scorecard' | 'weights' | 'phase2';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('harness');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('phase2');
   const [privateClips, setPrivateClips] = useState<TestClipSpec[]>([]);
   const baseCorpus = useMemo(() => buildGate1CorpusSpecs(), []);
   const allClips = useMemo(
@@ -76,10 +76,10 @@ export function App() {
   };
 
   const navItems: Array<{ id: ActiveTab; label: string }> = [
+    { id: 'phase2', label: 'v1.1.0 Hybrid MV3' },
     { id: 'harness', label: 'Blind A/B Bench' },
     { id: 'scorecard', label: 'Gate 1 Scorecard' },
     { id: 'weights', label: 'Model Weights' },
-    { id: 'phase2', label: 'Phase 2 MV3 Spike' },
   ];
 
   return (
@@ -172,8 +172,8 @@ export function App() {
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-[1400px] mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span>Keep Voice Live · GPL-3.0-or-later · 100% Local Zero-Cloud Audio Processing</span>
-          <span>Gate 0 Models: DeepFilterNet3 · FastEnhancer-L 48k · GTCRN · Causal Stereo M/S DSP</span>
+          <span>Keep Voice Live v1.1.0 · GPL-3.0-or-later · 100% Local Zero-Cloud Audio Processing</span>
+          <span>Engines: DeepFilterNet3 48 kHz · Dual-Stem INT8 Spleeter ONNX · Causal Stereo Side-Cut</span>
         </div>
       </footer>
     </div>

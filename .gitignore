@@ -2,6 +2,10 @@
 node_modules/
 dist/
 dist-extension/
+dist-extension-firefox/
+dist-amo-source/
+dist-r2-models/
+.cache-spleeter/
 .output/
 .aistudio/
 bun.lock

@@ -151,19 +151,24 @@
       <h2>Privacy &amp; Local Data Handling</h2>
       <ul>
         <li>
-          <strong>100% Local Audio Processing:</strong> Tab audio is processed strictly inside your browser's
-          local memory using an <code>AudioWorklet</code> and a single-threaded DeepFilterNet3 WebAssembly
-          worker. Audio is never recorded, saved to disk, or sent to any server.
+          <strong>100% Local Audio Processing:</strong> Tab audio is processed strictly inside your browser&apos;s
+          local memory using an <code>AudioWorklet</code> and single-threaded WebAssembly workers
+          (DeepFilterNet3 for Zero-Lag Voice mode, and ONNX Runtime Web for Heavy Music mode). Audio is never
+          recorded, saved to disk, or sent to any server.
         </li>
         <li>
-          <strong>Transient Tab Title Only:</strong> While filtering is active, the active tab's title is held
-          temporarily in ephemeral session memory (<code>storage.session</code>) solely to show which tab is
-          being filtered in the popup. It clears when you click Turn OFF and never leaves your device.
+          <strong>Optional One-Time Music Model Cache:</strong> Zero-Lag Voice mode runs completely offline out of
+          the box with zero network requests. Only if you explicitly switch to <strong>Heavy Music</strong> mode,
+          Keep Voice Live downloads the pre-trained Dual-Stem INT8 Spleeter model weights (~20 MB total) once from
+          first-party storage (<code>https://downloads.keep-voice.com</code> / <code>https://keep-voice.com</code>),
+          verifies their cryptographic SHA-256 checksums locally, and caches them in browser <code>IndexedDB</code>.
+          No cookies, identifiers, or media bytes are ever sent.
         </li>
         <li>
-          <strong>Minimal Saved Preference:</strong> Only your <strong>Music Side-Cut</strong> toggle is saved
-          locally in <code>storage.local</code>. Zero accounts, browsing history, URLs, cookies, or analytics
-          are collected.
+          <strong>Transient Tab Title &amp; Minimal Preferences:</strong> Only your <strong>Separation Mode</strong>
+          and <strong>Music Side-Cut</strong> settings are saved locally in <code>storage.local</code>, and the
+          active tab title is held temporarily in ephemeral <code>storage.session</code> memory while filtering is
+          active. Zero accounts, browsing history, URLs, or analytics are collected.
         </li>
       </ul>
       <p style="margin-top: 12px;">
@@ -184,17 +189,17 @@
           <strong>Turn ON</strong> or press <kbd>Alt+Shift+V</kbd>.
         </li>
         <li>
-          <code>tabCapture</code> — Captures the active tab's audio stream locally so speech enhancement can run
+          <code>tabCapture</code> — Captures the active tab&apos;s audio stream locally so speech enhancement can run
           in real time.
         </li>
         <li>
           <code>offscreen</code> (reasons: <code>USER_MEDIA</code> and <code>WORKERS</code>) — Hosts the
-          Web Audio <code>AudioContext</code>, <code>AudioWorklet</code>, and DeepFilterNet3 WebAssembly worker
+          Web Audio <code>AudioContext</code>, <code>AudioWorklet</code>, and single-threaded WebAssembly workers
           required by Manifest V3.
         </li>
         <li>
-          <code>storage</code> — Stores only your local Music Side-Cut setting (<code>storage.local</code>) and
-          ephemeral popup state (<code>storage.session</code>).
+          <code>storage</code> — Stores only your local Separation Mode and Music Side-Cut preferences
+          (<code>storage.local</code>) and ephemeral popup state (<code>storage.session</code>).
         </li>
       </ul>
     </section>
@@ -214,18 +219,36 @@
       </p>
       <p>
         <strong>DeepFilterNet3 WebAssembly (<code>models/df_bg.wasm</code>):</strong> Upstream Rust
-        <code>libDF</code> by Hendrik Schröter (<code>Rikorose/DeepFilterNet</code>) and browser SIMD build
+        <code>libDF</code> by Hendrik Schr&ouml;ter (<code>Rikorose/DeepFilterNet</code>) and browser SIMD build
         (<code>@lofcz/deepfilternet-web@0.1.0</code>), dual-licensed under
         <strong>MIT OR Apache-2.0</strong>.
       </p>
       <p class="muted">
-        SHA-256: <code class="hash">596034b83a03b546f33daa14b791bcdb59655cb3a07053ac39ddb0ba42c52fa4</code>
+        SHA-256 (<code>models/df_bg.wasm</code>):
+        <code class="hash">596034b83a03b546f33daa14b791bcdb59655cb3a07053ac39ddb0ba42c52fa4</code>
+      </p>
+      <p>
+        <strong>ONNX Runtime Web (<code>ort/ort.wasm.bundle.min.mjs</code>,
+        <code>ort/ort-wasm-simd-threaded.wasm</code>):</strong> Upstream single-threaded CPU WebAssembly SIMD
+        runtime from <code>microsoft/onnxruntime</code> (<code>onnxruntime-web@1.31.1</code>), licensed under the
+        <strong>MIT License</strong>.
       </p>
       <p class="muted">
-        Note on v1 upstream model provenance: DeepFilterNet3 code and checkpoints are published under MIT OR
-        Apache-2.0. Full upstream training-dataset licensing review (including PTDB-TUG oversampling noted in
-        the DeepFilterNet3 paper) remains transparently documented in <code>THIRD_PARTY_NOTICES.md</code> for
-        this free v1 release.
+        SHA-256 (<code>ort/ort.wasm.bundle.min.mjs</code>):
+        <code class="hash">51bd7168175767324ab0acfcfc4ca94a096a3826e3ebac9ccc4f195eb865f8dd</code><br />
+        SHA-256 (<code>ort/ort-wasm-simd-threaded.wasm</code>):
+        <code class="hash">4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d</code>
+      </p>
+      <p>
+        <strong>Deezer Spleeter 2-Stems ONNX (Optional Heavy Music Cache):</strong> Pre-trained 2-stem vocal and
+        accompaniment U-Net weights by Deezer (<code>deezer/spleeter</code>) exported to INT8 ONNX via
+        <code>k2-fsa/sherpa-onnx</code>, licensed under the <strong>MIT License</strong>.
+      </p>
+      <p class="muted">
+        Note on upstream model provenance: DeepFilterNet3, ONNX Runtime Web, and Spleeter 2-Stems code and
+        checkpoints carry permissive MIT / Apache-2.0 licenses. Upstream training-dataset review (including
+        PTDB-TUG oversampling noted in the DeepFilterNet3 paper) remains transparently documented in
+        <code>THIRD_PARTY_NOTICES.md</code>.
       </p>
     </section>
 
