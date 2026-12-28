@@ -21,9 +21,9 @@
   // Pinned SHA-256 digests for T=128 reshaped Dual-Stem INT8 Spleeter models.
   // Automatically populated by `python3 scripts/prepare-spleeter-models.py`.
   const EXPECTED_VOCALS_T128_SHA256 =
-    "PENDING_R2_UPLOAD_RUN_PREPARE_SPLEETER_MODELS_PY_VOCALS_T128_INT8";
+    "71e780c774abe45f5ad07127dc08ca65f87c838457d9b7d9ee5809dc99a0b531";
   const EXPECTED_ACCOMPANIMENT_T128_SHA256 =
-    "PENDING_R2_UPLOAD_RUN_PREPARE_SPLEETER_MODELS_PY_ACCOMP_T128_INT8";
+    "604694c6bf9ff3ff007ae1031a6d1d07cfb1da4c22e6a184b12e7dd23512fa87";
 
   const SPLEETER_DUAL_INT8_MANIFEST = {
     version: "spleeter-2stems-int8-t128-v1",
@@ -38,7 +38,7 @@
         id: "spleeter-2stems-int8-t128-vocals-v1",
         label: "Spleeter Vocals (INT8, T=128)",
         sha256: EXPECTED_VOCALS_T128_SHA256,
-        approxBytes: 10150000,
+        approxBytes: 26238864,
         urls: [
           "https://downloads.keep-voice.com/models/spleeter-2stems-int8-t128/vocals.t128.int8.onnx",
           "https://keep-voice.com/models/spleeter-2stems-int8-t128/vocals.t128.int8.onnx",
@@ -48,7 +48,7 @@
         id: "spleeter-2stems-int8-t128-accompaniment-v1",
         label: "Spleeter Accompaniment (INT8, T=128)",
         sha256: EXPECTED_ACCOMPANIMENT_T128_SHA256,
-        approxBytes: 10150000,
+        approxBytes: 26238864,
         urls: [
           "https://downloads.keep-voice.com/models/spleeter-2stems-int8-t128/accompaniment.t128.int8.onnx",
           "https://keep-voice.com/models/spleeter-2stems-int8-t128/accompaniment.t128.int8.onnx",
