@@ -1,14 +1,14 @@
-// Keep Voice Live v1.1.0 — Firefox 140+ MV3 Background Event Page & Hybrid Audio Engine (GPL-3.0-or-later)
+// Keep Voice Live v1.2.0 — Firefox 140+ MV3 Background Event Page & Hybrid Audio Engine (GPL-3.0-or-later)
 // Runs inside moz-extension:// (immune to YouTube CSP & Trusted Types) with minimal permissions:
 // activeTab, scripting, storage (zero host_permissions / <all_urls>).
 // Receives 512-sample stereo Int16 PCM over runtime.Port from content-bridge.js and processes it
 // through Tier 1 (Retuned DeepFilterNet3 48 kHz WASM + 1024-pt Stereo Side-Cut) or Tier 2
-// (Dual-Stem INT8 Spleeter ONNX Worker, T=128 stereo Wiener mask cached in IndexedDB).
+// (Parallel 2-Worker Dual-Stem FP16 T=64 Spleeter ONNX + Stereo 11 dB DF3 Post-Polish).
 "use strict";
 
 const extApi = typeof browser !== "undefined" ? browser : chrome;
 
-const SETTINGS_VERSION = 6;
+const SETTINGS_VERSION = 7;
 
 // Retuned Tier 1 DeepFilterNet3 production preset (48 kHz Worker WASM):
 // 20 dB ceiling + 0.0 post-filter + 10% phase-aligned dry Mid blend + smooth -4.5 dB pause dip
@@ -21,7 +21,8 @@ const DF3_PRESET = {
 };
 
 const TIER1_LABEL = "DeepFilterNet3 Worker WASM (48 kHz)";
-const TIER2_LABEL = "Spleeter Dual-Stem INT8 ONNX (Stereo)";
+const TIER2_LABEL = "Spleeter Dual-Stem FP16 T=64 + DF3 Polish (Stereo)";
+const FIREFOX_BRIDGE_FEEDER_DELAY_MS = 32;
 
 const DEFAULT_SESSION = {
   active: false,
@@ -34,6 +35,10 @@ const DEFAULT_SESSION = {
   modelCacheState: "idle",
   modelDownloadPct: 0,
   spleeterRtf: 0,
+  spleeterBackend: null,
+  df3PolishActive: false,
+  measuredAudioDelayMs: 0,
+  videoSyncState: "off",
   frameLength: 480,
   sampleRate: null,
   sampleRateMismatch: false,
@@ -62,6 +67,7 @@ let feederNode = null;
 let workletNode = null;
 let activeDf3Worker = null;
 let activeSpleeterWorker = null;
+let activeSpleeterAccompWorker = null;
 let spleeterTerminateTimer = null;
 let spleeterTransitionSeq = 0;
 
@@ -74,6 +80,12 @@ let activeBridgeTabId = null;
 let currentBypass = false;
 let currentSideCut = true;
 let currentProcessingMode = "live";
+let currentVideoSyncEnabled = false;
+
+let lastVideoSyncTabId = null;
+let lastVideoSyncActive = false;
+let lastVideoSyncDelayMs = 0;
+let videoSyncBusy = false;
 
 let spikeStats = {
   ipcChunks: 0,
@@ -106,6 +118,8 @@ async function getSettings() {
       settingsVersion: SETTINGS_VERSION,
       sideCutEnabled: typeof stored.sideCutEnabled === "boolean" ? stored.sideCutEnabled : true,
       processingMode: normalizeMode(stored.processingMode),
+      videoSyncEnabled:
+        typeof stored.videoSyncEnabled === "boolean" ? stored.videoSyncEnabled : false,
     };
     await extApi.storage.local.set(migrated);
     return migrated;
@@ -114,6 +128,8 @@ async function getSettings() {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled: typeof stored.sideCutEnabled === "boolean" ? stored.sideCutEnabled : true,
     processingMode: normalizeMode(stored.processingMode),
+    videoSyncEnabled:
+      typeof stored.videoSyncEnabled === "boolean" ? stored.videoSyncEnabled : false,
   };
 }
 
@@ -125,10 +141,13 @@ async function saveSettings(patch) {
       typeof patch.sideCutEnabled === "boolean" ? patch.sideCutEnabled : cur.sideCutEnabled,
     processingMode:
       patch.processingMode !== undefined ? normalizeMode(patch.processingMode) : cur.processingMode,
+    videoSyncEnabled:
+      typeof patch.videoSyncEnabled === "boolean" ? patch.videoSyncEnabled : cur.videoSyncEnabled,
   };
   await extApi.storage.local.set(next);
   currentSideCut = next.sideCutEnabled;
   currentProcessingMode = next.processingMode;
+  currentVideoSyncEnabled = next.videoSyncEnabled;
   return next;
 }
 
@@ -176,6 +195,105 @@ async function updateSession(patch) {
     broadcastSnapshot(await getFullSnapshot());
   }
   return next;
+}
+
+async function disableVideoSyncOnTab(tabId) {
+  if (typeof tabId === "number") {
+    try {
+      await extApi.tabs.sendMessage(tabId, {
+        type: "KVL_VIDEO_SYNC_UPDATE",
+        enabled: false,
+        delayMs: 0,
+      });
+    } catch {
+      // ignore
+    }
+  }
+  if (lastVideoSyncTabId === tabId || tabId === null) {
+    lastVideoSyncTabId = null;
+    lastVideoSyncActive = false;
+    lastVideoSyncDelayMs = 0;
+  }
+}
+
+async function syncVideoOverlayIfNeeded(forceSend = false) {
+  if (videoSyncBusy) return;
+  videoSyncBusy = true;
+  try {
+    const [settings, session] = await Promise.all([getSettings(), getSession()]);
+    const delayMs = Math.round(
+      Number(session.measuredAudioDelayMs || session.estimatedDeltaMs || 0)
+    );
+    const shouldSync = Boolean(
+      session.active &&
+        !session.bypass &&
+        typeof session.tabId === "number" &&
+        settings.processingMode === "music" &&
+        settings.videoSyncEnabled &&
+        session.activeTier === "tier2-spleeter" &&
+        delayMs >= 40
+    );
+
+    if (!shouldSync) {
+      if (lastVideoSyncActive && typeof lastVideoSyncTabId === "number") {
+        await disableVideoSyncOnTab(lastVideoSyncTabId);
+      }
+      if (session.videoSyncState !== "off") {
+        await updateSession({ videoSyncState: "off" });
+      }
+      return;
+    }
+
+    if (lastVideoSyncActive && lastVideoSyncTabId !== null && lastVideoSyncTabId !== session.tabId) {
+      await disableVideoSyncOnTab(lastVideoSyncTabId);
+    }
+
+    const delayDelta = Math.abs(delayMs - lastVideoSyncDelayMs);
+    if (
+      !forceSend &&
+      lastVideoSyncActive &&
+      lastVideoSyncTabId === session.tabId &&
+      delayDelta < 8
+    ) {
+      return;
+    }
+
+    let resp = null;
+    try {
+      resp = await extApi.tabs.sendMessage(session.tabId, {
+        type: "KVL_VIDEO_SYNC_UPDATE",
+        enabled: true,
+        delayMs,
+      });
+    } catch {
+      resp = null;
+    }
+
+    if (!resp || !resp.ok) {
+      await extApi.scripting.executeScript({
+        target: { tabId: session.tabId, allFrames: true },
+        files: ["video-sync-bridge.js"],
+      });
+      resp = await extApi.tabs.sendMessage(session.tabId, {
+        type: "KVL_VIDEO_SYNC_UPDATE",
+        enabled: true,
+        delayMs,
+      });
+    }
+
+    lastVideoSyncTabId = session.tabId;
+    lastVideoSyncActive = true;
+    lastVideoSyncDelayMs = delayMs;
+
+    const nextSyncState = (resp && resp.videoSyncState) || "syncing";
+    if (session.videoSyncState !== nextSyncState) {
+      await updateSession({ videoSyncState: nextSyncState });
+    }
+  } catch {
+    lastVideoSyncActive = false;
+  } finally {
+    videoSyncBusy = false;
+  }
 }
 
 function isRestrictedUrl(url) {
@@ -247,16 +365,28 @@ function stopSpleeterWorker(immediate) {
       // ignore
     }
   }
-  if (!activeSpleeterWorker) return;
+  if (!activeSpleeterWorker && !activeSpleeterAccompWorker) return;
   const workerToClose = activeSpleeterWorker;
+  const accompToClose = activeSpleeterAccompWorker;
   activeSpleeterWorker = null;
+  activeSpleeterAccompWorker = null;
 
   const finalize = () => {
-    try {
-      workerToClose.postMessage({ type: "destroy" });
-      workerToClose.terminate();
-    } catch {
-      // ignore
+    if (workerToClose) {
+      try {
+        workerToClose.postMessage({ type: "destroy" });
+        workerToClose.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    if (accompToClose) {
+      try {
+        accompToClose.postMessage({ type: "destroy" });
+        accompToClose.terminate();
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -318,8 +448,14 @@ async function activateTier2SpleeterIfDesired() {
     return;
   }
 
+  let spWorker = null;
+  let accompWorker = null;
   try {
-    const wasmBinary = await loadOrtWasmBinaryCopy();
+    const [wasmBinaryVocals, wasmBinaryAccomp, df3WasmModule] = await Promise.all([
+      loadOrtWasmBinaryCopy(),
+      loadOrtWasmBinaryCopy(),
+      loadDf3WasmModule().catch(() => null),
+    ]);
     if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
       return;
     }
@@ -327,19 +463,55 @@ async function activateTier2SpleeterIfDesired() {
     const vocalsCopy = cacheRes.vocalsBytes.slice(0);
     const accompCopy = cacheRes.accompanimentBytes.slice(0);
 
-    const channel = new MessageChannel();
-    const spWorker = new Worker(extApi.runtime.getURL("spleeter-worker.js"), {
+    const workletChannel = new MessageChannel();
+    const stemChannel = new MessageChannel();
+
+    accompWorker = new Worker(extApi.runtime.getURL("spleeter-accomp-worker.js"), {
       type: "module",
     });
 
     await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Accompaniment ONNX Worker warmup timed out")),
+        20000
+      );
+      accompWorker.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "ready") {
+          clearTimeout(timer);
+          resolve(msg);
+        } else if (msg.type === "init-error") {
+          clearTimeout(timer);
+          reject(new Error(msg.error || "Accompaniment ONNX init failed"));
+        }
+      };
+      accompWorker.onerror = (e) => {
+        clearTimeout(timer);
+        reject(new Error(e.message || "Accompaniment Worker script error"));
+      };
+      accompWorker.postMessage(
+        {
+          type: "init",
+          wasmBinary: wasmBinaryAccomp,
+          accompanimentBytes: accompCopy,
+          coordPort: stemChannel.port2,
+        },
+        [stemChannel.port2, wasmBinaryAccomp, accompCopy]
+      );
+    });
+
+    spWorker = new Worker(extApi.runtime.getURL("spleeter-worker.js"), {
+      type: "module",
+    });
+
+    const readyInfo = await new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error("Music Separation ONNX Worker warmup timed out")),
         20000
       );
       spWorker.onmessage = (ev) => {
         const msg = ev.data || {};
-        if (msg.type === "ready") {
+        if (msg.type === "ready" || msg.type === "init-overload") {
           clearTimeout(timer);
           resolve(msg);
         } else if (msg.type === "init-error") {
@@ -355,24 +527,53 @@ async function activateTier2SpleeterIfDesired() {
       spWorker.postMessage(
         {
           type: "init",
-          wasmBinary,
+          wasmBinary: wasmBinaryVocals,
           vocalsBytes: vocalsCopy,
-          accompanimentBytes: accompCopy,
-          timeFrames: cacheRes.timeFrames,
-          strideFrames: cacheRes.strideFrames,
-          lookaheadFrames: cacheRes.lookaheadFrames,
-          port: channel.port2,
+          accompPort: stemChannel.port1,
+          df3WasmModule,
+          df3PolishAttenDb: 11.0,
+          timeFrames: cacheRes.timeFrames || 64,
+          tierAStrideFrames: cacheRes.tierAStrideFrames || 3,
+          tierALookaheadFrames: cacheRes.tierALookaheadFrames || 3,
+          tierBStrideFrames: cacheRes.tierBStrideFrames || 6,
+          tierBLookaheadFrames: cacheRes.tierBLookaheadFrames || 4,
+          strideFrames: cacheRes.strideFrames || 6,
+          lookaheadFrames: cacheRes.lookaheadFrames || 4,
+          port: workletChannel.port2,
         },
-        [channel.port2, wasmBinary, vocalsCopy, accompCopy]
+        [workletChannel.port2, stemChannel.port1, wasmBinaryVocals, vocalsCopy]
       );
     });
 
-    if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
-      try {
-        spWorker.postMessage({ type: "destroy" });
-        spWorker.terminate();
-      } catch {
-        // ignore
+    if (
+      readyInfo.type === "init-overload" ||
+      mySeq !== spleeterTransitionSeq ||
+      currentProcessingMode !== "music" ||
+      !workletNode
+    ) {
+      for (const w of [spWorker, accompWorker]) {
+        if (w) {
+          try {
+            w.postMessage({ type: "destroy" });
+            w.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (readyInfo.type === "init-overload") {
+        await updateSession({
+          modelCacheState: "ready",
+          modelDownloadPct: 100,
+          activeTier: "tier1-df3",
+          spleeterBackend: null,
+          df3PolishActive: false,
+          runtimeLabel: TIER1_LABEL,
+          noticeText:
+            readyInfo.error ||
+            "Switched to Zero-Lag mode to prevent audio stutter on this device.",
+        });
+        void syncVideoOverlayIfNeeded(true);
       }
       return;
     }
@@ -385,37 +586,66 @@ async function activateTier2SpleeterIfDesired() {
           modelCacheState: "ready",
           modelDownloadPct: 100,
           activeTier: "tier1-df3",
+          spleeterBackend: null,
+          df3PolishActive: false,
           runtimeLabel: TIER1_LABEL,
           noticeText:
             msg.type === "rtf-overload"
               ? "Switched to Zero-Lag mode to prevent audio stutter on this device."
               : "Music separator restarted in Zero-Lag mode.",
         });
+        void syncVideoOverlayIfNeeded(true);
       }
     };
 
     activeSpleeterWorker = spWorker;
+    activeSpleeterAccompWorker = accompWorker;
     workletNode.port.postMessage({ runtimeLabel: TIER2_LABEL });
-    workletNode.port.postMessage({ type: "attach-spleeter-port", port: channel.port1 }, [
-      channel.port1,
-    ]);
+    workletNode.port.postMessage(
+      {
+        type: "attach-spleeter-port",
+        port: workletChannel.port1,
+        targetPrebuffer48k: readyInfo.targetPrebuffer48k,
+        maxQueue48k: readyInfo.maxQueue48k,
+        intrinsicDelayFrames: readyInfo.intrinsicDelayFrames,
+        backend: readyInfo.backend,
+        df3PolishActive: readyInfo.df3PolishActive,
+      },
+      [workletChannel.port1]
+    );
 
     await updateSession({
       modelCacheState: "ready",
       modelDownloadPct: 100,
       activeTier: "tier2-spleeter",
+      spleeterBackend: readyInfo.backend || "simd2w-tierB",
+      df3PolishActive: Boolean(readyInfo.df3PolishActive),
       runtimeLabel: TIER2_LABEL,
       noticeText: null,
     });
+    void syncVideoOverlayIfNeeded(true);
   } catch {
+    for (const w of [spWorker, accompWorker]) {
+      if (w) {
+        try {
+          w.postMessage({ type: "destroy" });
+          w.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
     stopSpleeterWorker(true);
     await updateSession({
       modelCacheState: "unavailable",
       modelDownloadPct: 0,
       activeTier: "tier1-df3",
+      spleeterBackend: null,
+      df3PolishActive: false,
       runtimeLabel: TIER1_LABEL,
       noticeText: "Heavy Music mode could not start — filtering with Zero-Lag mode.",
     });
+    void syncVideoOverlayIfNeeded(true);
   }
 }
 
@@ -462,6 +692,7 @@ async function startAudioPipeline(inputSampleRate) {
   const settings = await getSettings();
   currentSideCut = settings.sideCutEnabled;
   currentProcessingMode = settings.processingMode;
+  currentVideoSyncEnabled = settings.videoSyncEnabled;
 
   const targetSr = inputSampleRate === 48000 ? 48000 : 48000;
   audioCtx = new AudioContext({ sampleRate: targetSr, latencyHint: "interactive" });
@@ -577,15 +808,23 @@ async function startAudioPipeline(inputSampleRate) {
   workletNode.port.onmessage = (event) => {
     const data = event.data || {};
     if (data.type === "telemetry") {
+      const ctxOutLatencyMs = audioCtx
+        ? ((Number(audioCtx.baseLatency) || 0) + (Number(audioCtx.outputLatency) || 0)) * 1000
+        : 0;
+      const measuredAudioDelayMs =
+        (Number(data.estimatedDeltaMs) || 0) + ctxOutLatencyMs + FIREFOX_BRIDGE_FEEDER_DELAY_MS;
       const now = Date.now();
       if (now - spikeStats.lastLogMs >= 10000) {
         spikeStats.lastLogMs = now;
-        console.info("[KeepVoiceLive Firefox v1.1]", {
+        console.info("[KeepVoiceLive Firefox v1.2]", {
           runtime: data.runtimeLabel || activeRuntimeLabel,
           activeTier: data.activeTier || "tier1-df3",
+          spleeterBackend: data.spleeterBackend || null,
+          df3PolishActive: Boolean(data.df3PolishActive),
           spleeterRtf: Number((data.spleeterRtf || 0).toFixed(2)),
           avgFrameMs: Number((data.avgFrameMs || 0).toFixed(2)),
           estimatedDeltaMs: Number((data.estimatedDeltaMs || 0).toFixed(1)),
+          measuredAudioDelayMs: Number(measuredAudioDelayMs.toFixed(1)),
           df3Underruns: data.underrunCount || 0,
           feederUnderruns: spikeStats.feederUnderruns,
           feederTrims: spikeStats.feederTrims,
@@ -596,6 +835,9 @@ async function startAudioPipeline(inputSampleRate) {
       void updateSession({
         activeTier: data.activeTier || "tier1-df3",
         spleeterRtf: data.spleeterRtf ?? 0,
+        spleeterBackend: data.spleeterBackend ?? null,
+        df3PolishActive: Boolean(data.df3PolishActive),
+        measuredAudioDelayMs,
         frameLength: data.frameLength || 480,
         avgFrameMs: data.avgFrameMs || 0,
         estimatedDeltaMs: data.estimatedDeltaMs || 0,
@@ -612,6 +854,8 @@ async function startAudioPipeline(inputSampleRate) {
         sampleRate: sr,
         sampleRateMismatch: srMismatch,
         runtimeLabel: data.runtimeLabel || activeRuntimeLabel,
+      }).then(() => {
+        void syncVideoOverlayIfNeeded();
       });
     } else if (data.type === "spleeter-fallback") {
       stopSpleeterWorker(false);
@@ -619,8 +863,12 @@ async function startAudioPipeline(inputSampleRate) {
         modelCacheState: "ready",
         modelDownloadPct: 100,
         activeTier: "tier1-df3",
+        spleeterBackend: null,
+        df3PolishActive: false,
         runtimeLabel: TIER1_LABEL,
         noticeText: data.reason || "Switched to Zero-Lag mode to prevent audio stutter.",
+      }).then(() => {
+        void syncVideoOverlayIfNeeded(true);
       });
     } else if (data.type === "watchdog-tripped") {
       currentBypass = true;
@@ -628,6 +876,8 @@ async function startAudioPipeline(inputSampleRate) {
         bypass: true,
         workerStallTripped: true,
         watchdogReason: data.reason || "Worker processing stall detected",
+      }).then(() => {
+        void syncVideoOverlayIfNeeded(true);
       });
     }
   };
@@ -665,6 +915,7 @@ async function stopActiveCapture() {
   teardownAudioPipeline();
 
   if (typeof prevTabId === "number") {
+    await disableVideoSyncOnTab(prevTabId);
     try {
       await extApi.tabs.sendMessage(prevTabId, { type: "KVL_STOP_BRIDGE" });
     } catch {
@@ -957,6 +1208,7 @@ extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           workerStallTripped: false,
           watchdogReason: null,
         });
+        void syncVideoOverlayIfNeeded(true);
         sendResponse({ ok: true });
       } else if (msg.type === "SET_CONFIG") {
         const patch = {};
@@ -965,6 +1217,9 @@ extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (typeof msg.processingMode === "string") {
           patch.processingMode = normalizeMode(msg.processingMode);
+        }
+        if (typeof msg.videoSyncEnabled === "boolean") {
+          patch.videoSyncEnabled = msg.videoSyncEnabled;
         }
         const prevMode = currentProcessingMode;
         const next = await saveSettings(patch);
@@ -983,10 +1238,14 @@ extApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               activeTier: "tier1-df3",
               modelCacheState: "idle",
               modelDownloadPct: 0,
+              spleeterBackend: null,
+              df3PolishActive: false,
+              videoSyncState: "off",
               noticeText: null,
             });
           }
         }
+        void syncVideoOverlayIfNeeded(true);
         if (telemetryPorts.size > 0) {
           broadcastSnapshot(await getFullSnapshot());
         }

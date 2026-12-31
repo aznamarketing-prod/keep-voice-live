@@ -1,4 +1,4 @@
-// Keep Voice Live v1.1.0 — First-Party IndexedDB ONNX Model Cache & SHA-256 Integrity Verifier
+// Keep Voice Live v1.2.0 — First-Party IndexedDB ONNX Model Cache & SHA-256 Integrity Verifier
 // GPL-3.0-or-later · Zero <all_urls> / Zero host_permissions · Zero cookies or user identifiers
 //
 // Security & Privacy Invariants:
@@ -18,40 +18,42 @@
   // Strictly confined first-party HTTPS hostnames (Cloudflare R2 subdomain + primary website origin)
   const ALLOWED_MODEL_HOSTS = new Set(["downloads.keep-voice.com", "keep-voice.com"]);
 
-  // Pinned SHA-256 digests for T=128 reshaped Dual-Stem INT8 Spleeter models.
+  // Pinned SHA-256 digests for T=64 FP16-weight-compressed Dual-Stem Spleeter models (~19.5 MB x 2).
   // Automatically populated by `python3 scripts/prepare-spleeter-models.py`.
-  const EXPECTED_VOCALS_T128_SHA256 =
-    "71e780c774abe45f5ad07127dc08ca65f87c838457d9b7d9ee5809dc99a0b531";
-  const EXPECTED_ACCOMPANIMENT_T128_SHA256 =
-    "604694c6bf9ff3ff007ae1031a6d1d07cfb1da4c22e6a184b12e7dd23512fa87";
+  const EXPECTED_VOCALS_T64_FP16_SHA256 =
+    "c5a5d3051fec1c748d109e3bffe7ae2b2cf00cab634cd433f0557099511800dd";
+  const EXPECTED_ACCOMPANIMENT_T64_FP16_SHA256 =
+    "115d38988ba90dfe88d7a3de3ae3fdeec6078ebcbb2d394299b074a38a874762";
 
-  const SPLEETER_DUAL_INT8_MANIFEST = {
-    version: "spleeter-2stems-int8-t128-v1",
-    timeFrames: 128,
-    strideFrames: 24,
-    lookaheadFrames: 8,
-    fallbackTimeFrames: 512,
-    fallbackStrideFrames: 64,
-    fallbackLookaheadFrames: 8,
+  const SPLEETER_DUAL_FP16_MANIFEST = {
+    version: "spleeter-2stems-fp16-t64-v1",
+    timeFrames: 64,
+    tierAStrideFrames: 3,
+    tierALookaheadFrames: 3,
+    tierBStrideFrames: 6,
+    tierBLookaheadFrames: 4,
+    fallbackTimeFrames: 128,
+    fallbackStrideFrames: 12,
+    fallbackLookaheadFrames: 4,
     stems: {
       vocals: {
-        id: "spleeter-2stems-int8-t128-vocals-v1",
-        label: "Spleeter Vocals (INT8, T=128)",
-        sha256: EXPECTED_VOCALS_T128_SHA256,
-        approxBytes: 26238864,
+        id: "spleeter-2stems-fp16-t64-vocals-v1",
+        label: "Spleeter Vocals (FP16, T=64)",
+        sha256: EXPECTED_VOCALS_T64_FP16_SHA256,
+        approxBytes: 19694190,
         urls: [
-          "https://downloads.keep-voice.com/models/spleeter-2stems-int8-t128/vocals.t128.int8.onnx",
-          "https://keep-voice.com/models/spleeter-2stems-int8-t128/vocals.t128.int8.onnx",
+          "https://downloads.keep-voice.com/models/spleeter-2stems-fp16-t64/vocals.t64.fp16.onnx",
+          "https://keep-voice.com/models/spleeter-2stems-fp16-t64/vocals.t64.fp16.onnx",
         ],
       },
       accompaniment: {
-        id: "spleeter-2stems-int8-t128-accompaniment-v1",
-        label: "Spleeter Accompaniment (INT8, T=128)",
-        sha256: EXPECTED_ACCOMPANIMENT_T128_SHA256,
-        approxBytes: 26238864,
+        id: "spleeter-2stems-fp16-t64-accompaniment-v1",
+        label: "Spleeter Accompaniment (FP16, T=64)",
+        sha256: EXPECTED_ACCOMPANIMENT_T64_FP16_SHA256,
+        approxBytes: 19694197,
         urls: [
-          "https://downloads.keep-voice.com/models/spleeter-2stems-int8-t128/accompaniment.t128.int8.onnx",
-          "https://keep-voice.com/models/spleeter-2stems-int8-t128/accompaniment.t128.int8.onnx",
+          "https://downloads.keep-voice.com/models/spleeter-2stems-fp16-t64/accompaniment.t64.fp16.onnx",
+          "https://keep-voice.com/models/spleeter-2stems-fp16-t64/accompaniment.t64.fp16.onnx",
         ],
       },
     },
@@ -194,8 +196,8 @@
   let activeLoadPromise = null;
 
   async function ensureSpleeterModelsLoaded(onProgress) {
-    const vocalsSpec = SPLEETER_DUAL_INT8_MANIFEST.stems.vocals;
-    const accompSpec = SPLEETER_DUAL_INT8_MANIFEST.stems.accompaniment;
+    const vocalsSpec = SPLEETER_DUAL_FP16_MANIFEST.stems.vocals;
+    const accompSpec = SPLEETER_DUAL_FP16_MANIFEST.stems.accompaniment;
 
     // Guard gracefully if maintainer has not run scripts/prepare-spleeter-models.py & uploaded to R2 yet
     if (!isValidPinnedSha256(vocalsSpec.sha256) || !isValidPinnedSha256(accompSpec.sha256)) {
@@ -290,7 +292,7 @@
                 await writeCachedRecord(db, {
                   id: spec.id,
                   sha256: digestHex,
-                  timeFrames: SPLEETER_DUAL_INT8_MANIFEST.timeFrames,
+                  timeFrames: SPLEETER_DUAL_FP16_MANIFEST.timeFrames,
                   byteLength: buf.byteLength,
                   cachedAt: Date.now(),
                   bytes: buf,
@@ -308,9 +310,11 @@
           ok: true,
           vocalsBytes: loadedBuffers.vocals,
           accompanimentBytes: loadedBuffers.accompaniment,
-          timeFrames: SPLEETER_DUAL_INT8_MANIFEST.timeFrames,
-          strideFrames: SPLEETER_DUAL_INT8_MANIFEST.strideFrames,
-          lookaheadFrames: SPLEETER_DUAL_INT8_MANIFEST.lookaheadFrames,
+          timeFrames: SPLEETER_DUAL_FP16_MANIFEST.timeFrames,
+          tierAStrideFrames: SPLEETER_DUAL_FP16_MANIFEST.tierAStrideFrames,
+          tierALookaheadFrames: SPLEETER_DUAL_FP16_MANIFEST.tierALookaheadFrames,
+          tierBStrideFrames: SPLEETER_DUAL_FP16_MANIFEST.tierBStrideFrames,
+          tierBLookaheadFrames: SPLEETER_DUAL_FP16_MANIFEST.tierBLookaheadFrames,
         };
       } catch (err) {
         return {
@@ -336,7 +340,8 @@
   }
 
   globalThis.KvlModelCache = {
-    SPLEETER_DUAL_INT8_MANIFEST,
+    SPLEETER_DUAL_FP16_MANIFEST,
+    SPLEETER_DUAL_INT8_MANIFEST: SPLEETER_DUAL_FP16_MANIFEST,
     ALLOWED_MODEL_HOSTS,
     assertAllowedFirstPartyUrl,
     computeSha256Hex,

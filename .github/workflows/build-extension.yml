@@ -61,6 +61,10 @@ jobs:
             for (const p of m.permissions || []) {
               if (!allowed.has(p)) throw new Error("Forbidden Chromium permission: " + p);
             }
+            const allowedOptional = new Set(["scripting"]);
+            for (const op of m.optional_permissions || []) {
+              if (!allowedOptional.has(op)) throw new Error("Forbidden optional Chromium permission: " + op);
+            }
             if (m.host_permissions && m.host_permissions.length > 0) {
               throw new Error("host_permissions must not be present");
             }

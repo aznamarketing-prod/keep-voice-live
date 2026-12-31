@@ -56,6 +56,8 @@ const jsFiles = [
   path.join(ROOT, 'extension', 'df3-worklet.js'),
   path.join(ROOT, 'extension', 'kvl-worklet.js'),
   path.join(ROOT, 'extension', 'spleeter-worker.js'),
+  path.join(ROOT, 'extension', 'spleeter-accomp-worker.js'),
+  path.join(ROOT, 'extension', 'video-sync-bridge.js'),
 ];
 
 for (const file of jsFiles) {
@@ -148,6 +150,8 @@ for (const sharedFile of [
   'df3-worklet.js',
   'kvl-worklet.js',
   'spleeter-worker.js',
+  'spleeter-accomp-worker.js',
+  'video-sync-bridge.js',
 ]) {
   fs.copyFileSync(
     path.join(ROOT, 'extension', sharedFile),
@@ -165,5 +169,5 @@ fs.copyFileSync(ortBundleSrc, path.join(OUT_DIR, 'ort', 'ort.wasm.bundle.min.mjs
 fs.copyFileSync(ortWasmSrc, path.join(OUT_DIR, 'ort', 'ort-wasm-simd-threaded.wasm'));
 
 console.log(
-  `Built Firefox 140+ MV3 v1.1.0 extension in dist-extension-firefox/ (df_bg=${wasmHash.slice(0, 12)}…, ort=${ortWasmHash.slice(0, 12)}…)`
+  `Built Firefox 140+ MV3 v1.2.0 extension in dist-extension-firefox/ (df_bg=${wasmHash.slice(0, 12)}…, ort=${ortWasmHash.slice(0, 12)}…)`
 );

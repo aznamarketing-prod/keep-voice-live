@@ -161,16 +161,17 @@
         <li>
           <strong>Optional One-Time Music Model Cache:</strong> Zero-Lag Voice mode runs completely offline out of
           the box with zero network requests. Only if you explicitly switch to <strong>Heavy Music</strong> mode,
-          Keep Voice Live downloads the pre-trained Dual-Stem INT8 Spleeter model weights (~20 MB total) once from
-          first-party storage (<code>https://downloads.keep-voice.com</code> / <code>https://keep-voice.com</code>),
-          verifies their cryptographic SHA-256 checksums locally, and caches them in browser <code>IndexedDB</code>.
-          No cookies, user identifiers, or media bytes are ever sent.
+          Keep Voice Live downloads the pre-trained Dual-Stem FP16 <code>T=64</code> Spleeter model weights (~39 MB
+          total) once from first-party storage (<code>https://downloads.keep-voice.com</code> /
+          <code>https://keep-voice.com</code>), verifies their cryptographic SHA-256 checksums locally, and caches
+          them in browser <code>IndexedDB</code>. No cookies, user identifiers, or media bytes are ever sent.
         </li>
         <li>
           <strong>Declared Zero Data Collection:</strong> This add-on declares
-          <code>data_collection_permissions: ["none"]</code>. Only your local <strong>Separation Mode</strong> and
-          <strong>Music Side-Cut</strong> preferences are saved in <code>storage.local</code>, and the active tab
-          title is held temporarily in ephemeral session memory while filtering is active.
+          <code>data_collection_permissions: ["none"]</code>. Only your local <strong>Separation Mode</strong>,
+          <strong>Sync Video to Voice</strong>, and <strong>Music Side-Cut</strong> preferences are saved in
+          <code>storage.local</code>, and the active tab title is held temporarily in ephemeral session memory while
+          filtering is active.
         </li>
       </ul>
       <p style="margin-top: 12px;">
@@ -191,12 +192,12 @@
           <strong>Turn ON</strong> or press <kbd>Alt+Shift+V</kbd>. Zero persistent host permissions are requested.
         </li>
         <li>
-          <code>scripting</code> — Injects the lightweight active-tab player bridge and Point-and-Pick overlay on
-          demand when you activate filtering.
+          <code>scripting</code> — Injects the lightweight active-tab player bridge, Point-and-Pick overlay, and
+          optional local HTML5 video lip-sync buffer on demand when you activate filtering.
         </li>
         <li>
-          <code>storage</code> — Stores only your local Separation Mode and Music Side-Cut preferences
-          (<code>storage.local</code>) and ephemeral popup state (<code>storage.session</code>).
+          <code>storage</code> — Stores only your local Separation Mode, Sync Video to Voice, and Music Side-Cut
+          preferences (<code>storage.local</code>) and ephemeral popup state (<code>storage.session</code>).
         </li>
       </ul>
     </section>
@@ -238,8 +239,9 @@
       </p>
       <p>
         <strong>Deezer Spleeter 2-Stems ONNX (Optional Heavy Music Cache):</strong> Pre-trained 2-stem vocal and
-        accompaniment U-Net weights by Deezer (<code>deezer/spleeter</code>) exported to INT8 ONNX via
-        <code>k2-fsa/sherpa-onnx</code>, licensed under the <strong>MIT License</strong>.
+        accompaniment U-Net weights by Deezer (<code>deezer/spleeter</code>) reshaped deterministically to
+        <code>T=64</code> FP16 ONNX via <code>k2-fsa/sherpa-onnx</code>, licensed under the
+        <strong>MIT License</strong>.
       </p>
       <p class="muted">
         Note on upstream model provenance: DeepFilterNet3, ONNX Runtime Web, and Spleeter 2-Stems code and

@@ -1,5 +1,5 @@
 {
   "name": "Keep Voice Live",
-  "description": "100% local, zero-cloud MV3 browser extension (v1.1.0) and A/B audio harness combining <40 ms DeepFilterNet3 voice enhancement with T=128 Spleeter ONNX music separation.",
+  "description": "100% local, zero-cloud MV3 browser extension (v1.2.0) and A/B audio harness combining <40 ms DeepFilterNet3 voice enhancement with T=64 FP16 Spleeter + DF3 post-polish music separation and HTML5 video lip-sync.",
   "requestFramePermissions": []
 }

@@ -35,11 +35,11 @@ Under GPLv3 Section 6, this document records the upstream source repositories, v
 
 ## On-Demand First-Party Cached Tier 2 Model (NOT Bundled in Store Extension ZIPs)
 
-### 3. Deezer Spleeter 2-Stems (`T = 128` Dual-Stem INT8 ONNX: `vocals.t128.int8.onnx`, `accompaniment.t128.int8.onnx`)
+### 3. Deezer Spleeter 2-Stems (`T = 64` Dual-Stem FP16 ONNX: `vocals.t64.fp16.onnx`, `accompaniment.t64.fp16.onnx`)
 - **Upstream Model Source:** `https://github.com/deezer/spleeter` (2stems U-Net checkpoint, **MIT License**)
 - **Upstream ONNX Conversion:** `https://github.com/k2-fsa/sherpa-onnx` (`releases/tag/source-separation-models`, `scripts/spleeter`, **Apache-2.0 / MIT**)
 - **License:** **MIT License**
-- **Reproducible `T = 128` Graph Reshape & INT8 Preparation Recipe:**
+- **Reproducible `T = 64` Graph Reshape & FP16 Weight Compression Recipe:**
   ```bash
   python3 -m pip install onnx onnxruntime numpy
   python3 scripts/prepare-spleeter-models.py

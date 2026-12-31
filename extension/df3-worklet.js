@@ -1,4 +1,4 @@
-// Keep Voice Live v1.1.0 — Hybrid Two-Tier AudioWorkletProcessor + Speech-Gated Stereo Leveler
+// Keep Voice Live v1.2.0 — Hybrid Two-Tier AudioWorkletProcessor + Speech-Gated Stereo Leveler
 // GPL-3.0-or-later · Zero SharedArrayBuffer · Zero per-frame heap allocations
 //
 // Architecture:
@@ -10,11 +10,12 @@
 //     with adaptive 2-to-4 frame jitter ring and 192-sample raised-cosine underrun recovery.
 //   * Stage 4 (Tier 1): Exact 896-sample phase-aligned 10% dry Mid blend (0 comb filtering) + loud-music
 //     speech-gated leveler + -4.5 dB smooth pause dip + soft-knee peak limiter (-1.5 dBFS).
-// - Tier 2 ("tier2-spleeter", ~740 ms Heavy Music Separation Mode):
-//   * Streams interleaved 48 kHz stereo 480-frame (960-float) pooled buffers to dedicated Spleeter ONNX Worker
-//     (T=128 Dual-Stem INT8 Wiener mask + >11 kHz gated vocal air).
+// - Tier 2 ("tier2-spleeter", ~270–415 ms Low-Latency Heavy Music Separation Mode):
+//   * Streams interleaved 48 kHz stereo 480-frame (960-float) pooled buffers to parallel T=64 FP16 Dual-Stem
+//     Spleeter ONNX Workers + synchronous Stereo 11 dB DeepFilterNet3 post-polish cascade.
 //   * Preserves true 2-channel stereo L/R through Stage 4 via linked stereo leveler/limiter gain with 0% dry
-//     music bleed, crossfading click-free (1920 samples = 40 ms raised cosine) from/to Tier 1.
+//     music bleed, crossfading click-free (1920 samples = 40 ms raised cosine) from/to Tier 1, and reports
+//     exact sample-accurate delay (`estimatedDeltaMs`) for opt-in HTML5 `<video>` lip-sync alignment.
 "use strict";
 
 (() => {
@@ -255,9 +256,18 @@
       this.spOutWrite = 0;
       this.spOutRead = 0;
       this.spPrimed = false;
-      // Prebuffer ~160 ms of returned stereo samples once first Spleeter stride arrives
-      this.spTargetPrebuffer = 7680;
-      this.spMaxQueue = 48000;
+      // Adaptive Tier A (4320 frames = 90 ms) / Tier B (7680 frames = 160 ms) prebuffer
+      this.spTargetPrebuffer = 4320;
+      this.spMaxQueue = 10560;
+      this.spIntrinsicDelayFrames = 6228;
+      this.spBackend = "simd2w-tierB";
+      this.spDf3PolishActive = false;
+      this.spTotalWrittenIn = 0;
+      this.spTotalReadOut = 0;
+      this.spTrimActive = false;
+      this.spTrimFadeIdx = CROSSFADE_SAMPLES;
+      this.spTrimOldL = new Float32Array(CROSSFADE_SAMPLES);
+      this.spTrimOldR = new Float32Array(CROSSFADE_SAMPLES);
       this.spInFlight = 0;
       this.spSeq = 0;
       this.spQuantaSinceReturn = 0;
@@ -356,6 +366,21 @@
           this.workerPort.onmessage = (ev) => this.handleWorkerReturn(ev.data);
         } else if (data.type === "attach-spleeter-port" && data.port) {
           this.resetSpleeterRings();
+          if (typeof data.targetPrebuffer48k === "number" && data.targetPrebuffer48k >= 960) {
+            this.spTargetPrebuffer = data.targetPrebuffer48k;
+          }
+          if (typeof data.maxQueue48k === "number" && data.maxQueue48k > this.spTargetPrebuffer) {
+            this.spMaxQueue = data.maxQueue48k;
+          }
+          if (typeof data.intrinsicDelayFrames === "number" && data.intrinsicDelayFrames >= 0) {
+            this.spIntrinsicDelayFrames = data.intrinsicDelayFrames;
+          }
+          if (typeof data.backend === "string" && data.backend) {
+            this.spBackend = data.backend;
+          }
+          if (typeof data.df3PolishActive === "boolean") {
+            this.spDf3PolishActive = data.df3PolishActive;
+          }
           this.spleeterPort = data.port;
           this.spleeterReady = true;
           this.desiredTier = "tier2-spleeter";
@@ -429,6 +454,10 @@
       this.spOutWrite = 0;
       this.spOutRead = 0;
       this.spPrimed = false;
+      this.spTotalWrittenIn = 0;
+      this.spTotalReadOut = 0;
+      this.spTrimActive = false;
+      this.spTrimFadeIdx = CROSSFADE_SAMPLES;
       this.spInFlight = 0;
       this.spQuantaSinceReturn = 0;
       this.spMetaWrite = 0;
@@ -521,6 +550,28 @@
       this.trimFadeIdx = 0;
     }
 
+    startSpleeterCrossfadeTrim(dropFrames) {
+      const spAvail = this.spRingAvailable(this.spOutWrite, this.spOutRead);
+      if (spAvail < dropFrames + CROSSFADE_SAMPLES) return;
+      let p = this.spOutRead;
+      for (let i = 0; i < CROSSFADE_SAMPLES; i++) {
+        this.spTrimOldL[i] = this.spOutL[p];
+        this.spTrimOldR[i] = this.spOutR[p];
+        p = (p + 1) % SPLEETER_RING_FRAMES;
+      }
+      this.spOutRead = (this.spOutRead + dropFrames) % SPLEETER_RING_FRAMES;
+      this.spTotalReadOut += dropFrames;
+      const framesSkipped = Math.floor(
+        (this.spSamplesIntoMeta + dropFrames) / SPLEETER_FRAME_SAMPLES
+      );
+      this.spSamplesIntoMeta = (this.spSamplesIntoMeta + dropFrames) % SPLEETER_FRAME_SAMPLES;
+      for (let f = 0; f < framesSkipped && this.spMetaAvailable() > 1; f++) {
+        this.spMetaRead = (this.spMetaRead + 1) % META_RING_SIZE;
+      }
+      this.spTrimActive = true;
+      this.spTrimFadeIdx = 0;
+    }
+
     handleWorkerReturn(msg) {
       if (!msg) return;
 
@@ -601,6 +652,12 @@
             }
             if (typeof msg.rtf === "number" && msg.rtf > 0) {
               this.spRtf = msg.rtf;
+            }
+            if (typeof msg.df3PolishActive === "boolean") {
+              this.spDf3PolishActive = msg.df3PolishActive;
+            }
+            if (typeof msg.backend === "string" && msg.backend) {
+              this.spBackend = msg.backend;
             }
             this.spQuantaSinceReturn = 0;
           } else if (hasNonFinite) {
@@ -905,6 +962,7 @@
           this.spInR[this.spInWrite] = inR[i];
           this.spInWrite = (this.spInWrite + 1) % SPLEETER_RING_FRAMES;
         }
+        this.spTotalWrittenIn += len;
         while (this.spRingAvailable(this.spInWrite, this.spInRead) >= SPLEETER_FRAME_SAMPLES) {
           if (this.spleeterFreePool.length === 0) break;
           const buf = this.spleeterFreePool.pop();
@@ -929,10 +987,9 @@
           }
         }
 
-        // Guard against unbounded Tier 2 queue drift
-        if (this.spPrimed && spAvail > this.spMaxQueue) {
-          const drop = spAvail - this.spTargetPrebuffer;
-          this.spOutRead = (this.spOutRead + drop) % SPLEETER_RING_FRAMES;
+        // Smooth 192-sample raised-cosine drift trim if Tier 2 queue exceeds ceiling
+        if (this.spPrimed && !this.spTrimActive && spAvail > this.spMaxQueue) {
+          this.startSpleeterCrossfadeTrim(spAvail - this.spTargetPrebuffer);
         }
 
         // Spleeter stall guard (~2.5 s without any stride return once primed)
@@ -1144,11 +1201,23 @@
           }
           let p = this.spOutRead;
           for (let i = 0; i < len; i++) {
-            this.t2BufL[i] = this.spOutL[p];
-            this.t2BufR[i] = this.spOutR[p];
+            let yL = this.spOutL[p];
+            let yR = this.spOutR[p];
             p = (p + 1) % SPLEETER_RING_FRAMES;
+            if (this.spTrimActive) {
+              const w = COS_RAMP[this.spTrimFadeIdx];
+              yL = this.spTrimOldL[this.spTrimFadeIdx] * (1.0 - w) + yL * w;
+              yR = this.spTrimOldR[this.spTrimFadeIdx] * (1.0 - w) + yR * w;
+              this.spTrimFadeIdx++;
+              if (this.spTrimFadeIdx >= CROSSFADE_SAMPLES) {
+                this.spTrimActive = false;
+              }
+            }
+            this.t2BufL[i] = yL;
+            this.t2BufR[i] = yR;
           }
           this.spOutRead = p;
+          this.spTotalReadOut += len;
           this.spSamplesIntoMeta += len;
           if (this.spSamplesIntoMeta >= SPLEETER_FRAME_SAMPLES) {
             this.spSamplesIntoMeta -= SPLEETER_FRAME_SAMPLES;
@@ -1315,8 +1384,12 @@
         }
 
         const sideCutDelayMs = this.sideCutEnabled ? (SIDE_CUT_ALGO_DELAY / this.sr) * 1000 : 0;
+        const tier2DelayFrames = Math.max(
+          0,
+          this.spTotalWrittenIn - this.spTotalReadOut + this.spIntrinsicDelayFrames
+        );
         const estimatedDeltaMs = isTier2
-          ? 743 + (this.spTargetPrebuffer / this.sr) * 1000
+          ? (tier2DelayFrames / this.sr) * 1000
           : (this.modelLookaheadSamples / this.sr) * 1000 +
             (((1 + this.targetBufferFrames) * this.frameLength) / this.sr) * 1000 +
             sideCutDelayMs +
@@ -1326,6 +1399,8 @@
           type: "telemetry",
           activeTier: this.activeTier,
           spleeterRtf: this.spRtf,
+          spleeterBackend: isTier2 ? this.spBackend : null,
+          df3PolishActive: isTier2 ? this.spDf3PolishActive : false,
           frameLength: this.frameLength,
           avgFrameMs,
           estimatedDeltaMs,

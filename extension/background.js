@@ -1,16 +1,18 @@
-// Keep Voice Live v1.1.0 — MV3 Background Service Worker (GPL-3.0-or-later)
-// Minimal permissions: activeTab, tabCapture, offscreen (reasons: ['USER_MEDIA', 'WORKERS']), storage.
-// Persistent storage saves only local user preferences (Music Side-Cut and Processing Mode).
+// Keep Voice Live v1.2.0 — MV3 Background Service Worker (GPL-3.0-or-later)
+// Minimal required permissions: activeTab, tabCapture, offscreen (reasons: ['USER_MEDIA', 'WORKERS']), storage.
+// Optional user-gesture permission: scripting (used strictly when the user opts into "Sync Video to Voice").
+// Persistent storage saves only local user preferences (Music Side-Cut, Separation Mode, Video Sync toggle).
 // Ephemeral session state lives in chrome.storage.session and streams to the popup while open.
 
 const OFFSCREEN_PATH = 'offscreen.html';
 
-const SETTINGS_VERSION = 6;
+const SETTINGS_VERSION = 7;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   sideCutEnabled: true,
-  processingMode: 'live', // 'live' (Tier 1 Zero-Lag DF3) | 'music' (Tier 2 Heavy Music ONNX)
+  processingMode: 'live', // 'live' (Tier 1 Zero-Lag DF3) | 'music' (Tier 2 Low-Latency T=64 Spleeter + DF3 Polish)
+  videoSyncEnabled: false,
 };
 
 // Retuned Tier 1 DeepFilterNet3 production preset (48 kHz Worker WASM):
@@ -33,6 +35,10 @@ const DEFAULT_SESSION = {
   modelCacheState: 'idle',
   modelDownloadPct: 0,
   spleeterRtf: 0,
+  spleeterBackend: null,
+  df3PolishActive: false,
+  measuredAudioDelayMs: 0,
+  videoSyncState: 'off',
   noticeText: null,
   frameLength: 480,
   sampleRate: null,
@@ -56,6 +62,11 @@ const DEFAULT_SESSION = {
 
 const telemetryPorts = new Set();
 
+let lastVideoSyncTabId = null;
+let lastVideoSyncActive = false;
+let lastVideoSyncDelayMs = 0;
+let videoSyncBusy = false;
+
 function normalizeMode(val) {
   return val === 'music' ? 'music' : 'live';
 }
@@ -77,6 +88,8 @@ async function getSettings() {
       settingsVersion: SETTINGS_VERSION,
       sideCutEnabled: typeof stored.sideCutEnabled === 'boolean' ? stored.sideCutEnabled : true,
       processingMode: normalizeMode(stored.processingMode),
+      videoSyncEnabled:
+        typeof stored.videoSyncEnabled === 'boolean' ? stored.videoSyncEnabled : false,
     };
     await chrome.storage.local.clear();
     await chrome.storage.local.set(migrated);
@@ -86,6 +99,8 @@ async function getSettings() {
     settingsVersion: SETTINGS_VERSION,
     sideCutEnabled: typeof stored.sideCutEnabled === 'boolean' ? stored.sideCutEnabled : true,
     processingMode: normalizeMode(stored.processingMode),
+    videoSyncEnabled:
+      typeof stored.videoSyncEnabled === 'boolean' ? stored.videoSyncEnabled : false,
   };
 }
 
@@ -97,6 +112,8 @@ async function saveSettings(patch) {
       typeof patch.sideCutEnabled === 'boolean' ? patch.sideCutEnabled : cur.sideCutEnabled,
     processingMode:
       patch.processingMode !== undefined ? normalizeMode(patch.processingMode) : cur.processingMode,
+    videoSyncEnabled:
+      typeof patch.videoSyncEnabled === 'boolean' ? patch.videoSyncEnabled : cur.videoSyncEnabled,
   };
   await chrome.storage.local.set(next);
   return next;
@@ -130,6 +147,115 @@ async function updateSession(patch) {
     broadcastSnapshot(await getFullSnapshot());
   }
   return next;
+}
+
+async function disableVideoSyncOnTab(tabId) {
+  if (typeof tabId === 'number') {
+    try {
+      await chrome.tabs.sendMessage(tabId, {
+        type: 'KVL_VIDEO_SYNC_UPDATE',
+        enabled: false,
+        delayMs: 0,
+      });
+    } catch {
+      // Tab may not have video-sync-bridge injected or may be closed
+    }
+  }
+  if (lastVideoSyncTabId === tabId || tabId === null) {
+    lastVideoSyncTabId = null;
+    lastVideoSyncActive = false;
+    lastVideoSyncDelayMs = 0;
+  }
+}
+
+async function syncVideoOverlayIfNeeded(forceSend = false) {
+  if (videoSyncBusy) return;
+  videoSyncBusy = true;
+  try {
+    const [settings, session] = await Promise.all([getSettings(), getSession()]);
+    const delayMs = Math.round(
+      Number(session.measuredAudioDelayMs || session.estimatedDeltaMs || 0)
+    );
+    const shouldSync = Boolean(
+      session.active &&
+        !session.bypass &&
+        typeof session.tabId === 'number' &&
+        settings.processingMode === 'music' &&
+        settings.videoSyncEnabled &&
+        session.activeTier === 'tier2-spleeter' &&
+        delayMs >= 40
+    );
+
+    if (!shouldSync) {
+      if (lastVideoSyncActive && typeof lastVideoSyncTabId === 'number') {
+        await disableVideoSyncOnTab(lastVideoSyncTabId);
+      }
+      if (session.videoSyncState !== 'off') {
+        await updateSession({ videoSyncState: 'off' });
+      }
+      return;
+    }
+
+    if (lastVideoSyncActive && lastVideoSyncTabId !== null && lastVideoSyncTabId !== session.tabId) {
+      await disableVideoSyncOnTab(lastVideoSyncTabId);
+    }
+
+    const delayDelta = Math.abs(delayMs - lastVideoSyncDelayMs);
+    if (
+      !forceSend &&
+      lastVideoSyncActive &&
+      lastVideoSyncTabId === session.tabId &&
+      delayDelta < 8
+    ) {
+      return;
+    }
+
+    const hasScripting =
+      Boolean(chrome.scripting) &&
+      (await chrome.permissions.contains({ permissions: ['scripting'] }).catch(() => false));
+    if (!hasScripting) {
+      if (session.videoSyncState !== 'permission-needed') {
+        await updateSession({ videoSyncState: 'permission-needed' });
+      }
+      return;
+    }
+
+    let resp = null;
+    try {
+      resp = await chrome.tabs.sendMessage(session.tabId, {
+        type: 'KVL_VIDEO_SYNC_UPDATE',
+        enabled: true,
+        delayMs,
+      });
+    } catch {
+      resp = null;
+    }
+
+    if (!resp || !resp.ok) {
+      await chrome.scripting.executeScript({
+        target: { tabId: session.tabId },
+        files: ['video-sync-bridge.js'],
+      });
+      resp = await chrome.tabs.sendMessage(session.tabId, {
+        type: 'KVL_VIDEO_SYNC_UPDATE',
+        enabled: true,
+        delayMs,
+      });
+    }
+
+    lastVideoSyncTabId = session.tabId;
+    lastVideoSyncActive = true;
+    lastVideoSyncDelayMs = delayMs;
+
+    const nextSyncState = (resp && resp.videoSyncState) || 'syncing';
+    if (session.videoSyncState !== nextSyncState) {
+      await updateSession({ videoSyncState: nextSyncState });
+    }
+  } catch {
+    lastVideoSyncActive = false;
+  } finally {
+    videoSyncBusy = false;
+  }
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -179,6 +305,11 @@ async function startCaptureOnActiveTab() {
     return false;
   }
 
+  const prevSession = await getSession();
+  if (typeof prevSession.tabId === 'number') {
+    await disableVideoSyncOnTab(prevSession.tabId);
+  }
+
   try {
     await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP' });
   } catch {
@@ -199,6 +330,10 @@ async function startCaptureOnActiveTab() {
     modelCacheState: settings.processingMode === 'music' ? 'checking' : 'idle',
     modelDownloadPct: 0,
     spleeterRtf: 0,
+    spleeterBackend: null,
+    df3PolishActive: false,
+    measuredAudioDelayMs: 0,
+    videoSyncState: 'off',
     noticeText: null,
     frameLength: 480,
     avgFrameMs: 0,
@@ -235,6 +370,10 @@ async function startCaptureOnActiveTab() {
 }
 
 async function stopCaptureAndCloseOffscreen() {
+  const prevSession = await getSession();
+  if (typeof prevSession.tabId === 'number') {
+    await disableVideoSyncOnTab(prevSession.tabId);
+  }
   try {
     await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP' });
   } catch {
@@ -288,6 +427,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           workerStallTripped: false,
           watchdogReason: null,
         });
+        void syncVideoOverlayIfNeeded(true);
         try {
           await chrome.runtime.sendMessage({
             type: 'OFFSCREEN_BYPASS',
@@ -305,23 +445,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.processingMode === 'string') {
           patch.processingMode = normalizeMode(msg.processingMode);
         }
+        if (typeof msg.videoSyncEnabled === 'boolean') {
+          patch.videoSyncEnabled = msg.videoSyncEnabled;
+        }
         const saved = await saveSettings(patch);
         if (patch.processingMode === 'live') {
           await updateSession({
             activeTier: 'tier1-df3',
             modelCacheState: 'idle',
             modelDownloadPct: 0,
+            spleeterBackend: null,
+            df3PolishActive: false,
+            videoSyncState: 'off',
             noticeText: null,
           });
         } else if (patch.processingMode === 'music') {
           const curSess = await getSession();
-          if (curSess.active) {
+          if (curSess.active && curSess.activeTier !== 'tier2-spleeter') {
             await updateSession({
               modelCacheState: 'checking',
               noticeText: null,
             });
           }
         }
+        void syncVideoOverlayIfNeeded(true);
         if (telemetryPorts.size > 0) {
           broadcastSnapshot(await getFullSnapshot());
         }
@@ -347,6 +494,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (typeof msg.modelDownloadPct === 'number') patch.modelDownloadPct = msg.modelDownloadPct;
         if ('noticeText' in msg) patch.noticeText = msg.noticeText;
         await updateSession(patch);
+        void syncVideoOverlayIfNeeded();
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_MODEL_PROGRESS') {
         await updateSession({
@@ -354,13 +502,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           modelDownloadPct: typeof msg.modelDownloadPct === 'number' ? msg.modelDownloadPct : 0,
           ...(msg.noticeText !== undefined ? { noticeText: msg.noticeText } : {}),
           ...(msg.activeTier ? { activeTier: msg.activeTier } : {}),
+          ...(msg.spleeterBackend !== undefined ? { spleeterBackend: msg.spleeterBackend } : {}),
+          ...(typeof msg.df3PolishActive === 'boolean'
+            ? { df3PolishActive: msg.df3PolishActive }
+            : {}),
           ...(msg.runtimeLabel ? { runtimeLabel: msg.runtimeLabel } : {}),
         });
+        void syncVideoOverlayIfNeeded(true);
         sendResponse({ ok: true });
       } else if (msg.type === 'OFFSCREEN_TELEMETRY') {
         await updateSession({
           activeTier: msg.activeTier || 'tier1-df3',
           spleeterRtf: msg.spleeterRtf ?? 0,
+          spleeterBackend: msg.spleeterBackend ?? null,
+          df3PolishActive: Boolean(msg.df3PolishActive),
+          measuredAudioDelayMs: msg.measuredAudioDelayMs ?? msg.estimatedDeltaMs ?? 0,
           frameLength: msg.frameLength ?? 480,
           avgFrameMs: msg.avgFrameMs,
           estimatedDeltaMs: msg.estimatedDeltaMs,
@@ -378,6 +534,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           sampleRateMismatch: Boolean(msg.sampleRateMismatch),
           ...(msg.runtimeLabel ? { runtimeLabel: msg.runtimeLabel } : {}),
         });
+        void syncVideoOverlayIfNeeded();
         sendResponse({ ok: true });
       } else if (msg.type === 'WATCHDOG_TRIPPED') {
         await updateSession({
@@ -385,6 +542,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           workerStallTripped: true,
           watchdogReason: msg.reason || 'Worker processing stall detected',
         });
+        void syncVideoOverlayIfNeeded(true);
         sendResponse({ ok: true });
       }
     } catch (err) {

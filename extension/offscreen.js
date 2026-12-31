@@ -1,6 +1,6 @@
-// Keep Voice Live v1.1.0 — Offscreen Hybrid Audio Pipeline (GPL-3.0-or-later)
+// Keep Voice Live v1.2.0 — Offscreen Hybrid Audio Pipeline (GPL-3.0-or-later)
 // Tier 1 (<40 ms): Dedicated single-thread DeepFilterNet3 WebAssembly Worker via MessageChannel.
-// Tier 2 (~740 ms): Optional Dual-Stem INT8 Spleeter ONNX Worker (T=128 stereo Wiener mask) cached in IndexedDB.
+// Tier 2 (~270–415 ms): Parallel 2-Worker Dual-Stem FP16 T=64 Spleeter ONNX + Stereo 11 dB DF3 Post-Polish.
 // Falls back cleanly to Tier 1 on CPU RTF overload/offline first-run, and to kvl-worklet.js if DF3 WASM fails.
 "use strict";
 
@@ -10,6 +10,7 @@ let sourceNode = null;
 let workletNode = null;
 let activeDf3Worker = null;
 let activeSpleeterWorker = null;
+let activeSpleeterAccompWorker = null;
 let spleeterTerminateTimer = null;
 let spleeterTransitionSeq = 0;
 
@@ -27,7 +28,7 @@ let currentLevelerEnabled = true;
 let currentDryBlendPct = 10;
 
 const TIER1_LABEL = "DeepFilterNet3 Worker WASM (48 kHz)";
-const TIER2_LABEL = "Spleeter Dual-Stem INT8 ONNX (Stereo)";
+const TIER2_LABEL = "Spleeter Dual-Stem FP16 T=64 + DF3 Polish (Stereo)";
 
 async function loadDf3WasmModule() {
   if (compiledDf3Module) return compiledDf3Module;
@@ -78,16 +79,28 @@ function stopSpleeterWorker(immediate) {
       // ignore
     }
   }
-  if (!activeSpleeterWorker) return;
+  if (!activeSpleeterWorker && !activeSpleeterAccompWorker) return;
   const workerToClose = activeSpleeterWorker;
+  const accompToClose = activeSpleeterAccompWorker;
   activeSpleeterWorker = null;
+  activeSpleeterAccompWorker = null;
 
   const finalize = () => {
-    try {
-      workerToClose.postMessage({ type: "destroy" });
-      workerToClose.terminate();
-    } catch {
-      // ignore
+    if (workerToClose) {
+      try {
+        workerToClose.postMessage({ type: "destroy" });
+        workerToClose.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    if (accompToClose) {
+      try {
+        accompToClose.postMessage({ type: "destroy" });
+        accompToClose.terminate();
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -153,8 +166,14 @@ async function activateTier2SpleeterIfDesired() {
     return;
   }
 
+  let spWorker = null;
+  let accompWorker = null;
   try {
-    const wasmBinary = await loadOrtWasmBinaryCopy();
+    const [wasmBinaryVocals, wasmBinaryAccomp, df3WasmModule] = await Promise.all([
+      loadOrtWasmBinaryCopy(),
+      loadOrtWasmBinaryCopy(),
+      loadDf3WasmModule().catch(() => null),
+    ]);
     if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
       return;
     }
@@ -162,19 +181,55 @@ async function activateTier2SpleeterIfDesired() {
     const vocalsCopy = cacheRes.vocalsBytes.slice(0);
     const accompCopy = cacheRes.accompanimentBytes.slice(0);
 
-    const channel = new MessageChannel();
-    const spWorker = new Worker(chrome.runtime.getURL("spleeter-worker.js"), {
+    const workletChannel = new MessageChannel();
+    const stemChannel = new MessageChannel();
+
+    accompWorker = new Worker(chrome.runtime.getURL("spleeter-accomp-worker.js"), {
       type: "module",
     });
 
     await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Accompaniment ONNX Worker warmup timed out")),
+        20000
+      );
+      accompWorker.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "ready") {
+          clearTimeout(timer);
+          resolve(msg);
+        } else if (msg.type === "init-error") {
+          clearTimeout(timer);
+          reject(new Error(msg.error || "Accompaniment ONNX init failed"));
+        }
+      };
+      accompWorker.onerror = (e) => {
+        clearTimeout(timer);
+        reject(new Error(e.message || "Accompaniment Worker script error"));
+      };
+      accompWorker.postMessage(
+        {
+          type: "init",
+          wasmBinary: wasmBinaryAccomp,
+          accompanimentBytes: accompCopy,
+          coordPort: stemChannel.port2,
+        },
+        [stemChannel.port2, wasmBinaryAccomp, accompCopy]
+      );
+    });
+
+    spWorker = new Worker(chrome.runtime.getURL("spleeter-worker.js"), {
+      type: "module",
+    });
+
+    const readyInfo = await new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error("Music Separation ONNX Worker warmup timed out")),
         20000
       );
       spWorker.onmessage = (ev) => {
         const msg = ev.data || {};
-        if (msg.type === "ready") {
+        if (msg.type === "ready" || msg.type === "init-overload") {
           clearTimeout(timer);
           resolve(msg);
         } else if (msg.type === "init-error") {
@@ -190,24 +245,51 @@ async function activateTier2SpleeterIfDesired() {
       spWorker.postMessage(
         {
           type: "init",
-          wasmBinary,
+          wasmBinary: wasmBinaryVocals,
           vocalsBytes: vocalsCopy,
-          accompanimentBytes: accompCopy,
-          timeFrames: cacheRes.timeFrames,
-          strideFrames: cacheRes.strideFrames,
-          lookaheadFrames: cacheRes.lookaheadFrames,
-          port: channel.port2,
+          accompPort: stemChannel.port1,
+          df3WasmModule,
+          df3PolishAttenDb: 11.0,
+          timeFrames: cacheRes.timeFrames || 64,
+          tierAStrideFrames: cacheRes.tierAStrideFrames || 3,
+          tierALookaheadFrames: cacheRes.tierALookaheadFrames || 3,
+          tierBStrideFrames: cacheRes.tierBStrideFrames || 6,
+          tierBLookaheadFrames: cacheRes.tierBLookaheadFrames || 4,
+          strideFrames: cacheRes.strideFrames || 6,
+          lookaheadFrames: cacheRes.lookaheadFrames || 4,
+          port: workletChannel.port2,
         },
-        [channel.port2, wasmBinary, vocalsCopy, accompCopy]
+        [workletChannel.port2, stemChannel.port1, wasmBinaryVocals, vocalsCopy]
       );
     });
 
-    if (mySeq !== spleeterTransitionSeq || currentProcessingMode !== "music" || !workletNode) {
-      try {
-        spWorker.postMessage({ type: "destroy" });
-        spWorker.terminate();
-      } catch {
-        // ignore
+    if (
+      readyInfo.type === "init-overload" ||
+      mySeq !== spleeterTransitionSeq ||
+      currentProcessingMode !== "music" ||
+      !workletNode
+    ) {
+      for (const w of [spWorker, accompWorker]) {
+        if (w) {
+          try {
+            w.postMessage({ type: "destroy" });
+            w.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (readyInfo.type === "init-overload") {
+        sendSafeMessage({
+          type: "OFFSCREEN_MODEL_PROGRESS",
+          modelCacheState: "ready",
+          modelDownloadPct: 100,
+          activeTier: "tier1-df3",
+          runtimeLabel: TIER1_LABEL,
+          noticeText:
+            readyInfo.error ||
+            "Switched to Zero-Lag mode to prevent audio stutter on this device.",
+        });
       }
       return;
     }
@@ -232,20 +314,42 @@ async function activateTier2SpleeterIfDesired() {
     };
 
     activeSpleeterWorker = spWorker;
+    activeSpleeterAccompWorker = accompWorker;
     workletNode.port.postMessage({ runtimeLabel: TIER2_LABEL });
-    workletNode.port.postMessage({ type: "attach-spleeter-port", port: channel.port1 }, [
-      channel.port1,
-    ]);
+    workletNode.port.postMessage(
+      {
+        type: "attach-spleeter-port",
+        port: workletChannel.port1,
+        targetPrebuffer48k: readyInfo.targetPrebuffer48k,
+        maxQueue48k: readyInfo.maxQueue48k,
+        intrinsicDelayFrames: readyInfo.intrinsicDelayFrames,
+        backend: readyInfo.backend,
+        df3PolishActive: readyInfo.df3PolishActive,
+      },
+      [workletChannel.port1]
+    );
 
     sendSafeMessage({
       type: "OFFSCREEN_MODEL_PROGRESS",
       modelCacheState: "ready",
       modelDownloadPct: 100,
       activeTier: "tier2-spleeter",
+      spleeterBackend: readyInfo.backend || "simd2w-tierB",
+      df3PolishActive: Boolean(readyInfo.df3PolishActive),
       runtimeLabel: TIER2_LABEL,
       noticeText: null,
     });
   } catch (err) {
+    for (const w of [spWorker, accompWorker]) {
+      if (w) {
+        try {
+          w.postMessage({ type: "destroy" });
+          w.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
     stopSpleeterWorker(true);
     sendSafeMessage({
       type: "OFFSCREEN_MODEL_PROGRESS",
@@ -397,10 +501,17 @@ async function attachProcessor() {
       ? "muted"
       : "live";
     if (data.type === "telemetry") {
+      const ctxOutLatencyMs = audioCtx
+        ? ((Number(audioCtx.baseLatency) || 0) + (Number(audioCtx.outputLatency) || 0)) * 1000
+        : 0;
+      const measuredAudioDelayMs = (Number(data.estimatedDeltaMs) || 0) + ctxOutLatencyMs;
       sendSafeMessage({
         type: "OFFSCREEN_TELEMETRY",
         activeTier: data.activeTier || "tier1-df3",
         spleeterRtf: data.spleeterRtf ?? 0,
+        spleeterBackend: data.spleeterBackend ?? null,
+        df3PolishActive: Boolean(data.df3PolishActive),
+        measuredAudioDelayMs,
         frameLength: data.frameLength || 480,
         avgFrameMs: data.avgFrameMs,
         estimatedDeltaMs: data.estimatedDeltaMs,

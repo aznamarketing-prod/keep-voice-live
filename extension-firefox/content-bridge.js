@@ -251,6 +251,9 @@
           // ignore
         }
       }
+      if (window.__kvlVideoSyncBridge && typeof window.__kvlVideoSyncBridge.stopSync === "function") {
+        window.__kvlVideoSyncBridge.stopSync();
+      }
       activeElement = null;
       activeGraph = null;
     }
@@ -548,6 +551,7 @@
       inspect,
       stopBridge,
       cleanupPicker,
+      getActiveMediaElement: () => activeElement,
     };
   }
 

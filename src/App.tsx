@@ -76,7 +76,7 @@ export function App() {
   };
 
   const navItems: Array<{ id: ActiveTab; label: string }> = [
-    { id: 'phase2', label: 'v1.1.0 Hybrid MV3' },
+    { id: 'phase2', label: 'v1.2.0 Hybrid MV3' },
     { id: 'harness', label: 'Blind A/B Bench' },
     { id: 'scorecard', label: 'Gate 1 Scorecard' },
     { id: 'weights', label: 'Model Weights' },
@@ -172,8 +172,8 @@ export function App() {
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-[1400px] mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span>Keep Voice Live v1.1.0 · GPL-3.0-or-later · 100% Local Zero-Cloud Audio Processing</span>
-          <span>Engines: DeepFilterNet3 48 kHz · Dual-Stem INT8 Spleeter ONNX · Causal Stereo Side-Cut</span>
+          <span>Keep Voice Live v1.2.0 · GPL-3.0-or-later · 100% Local Zero-Cloud Audio Processing</span>
+          <span>Engines: DeepFilterNet3 48 kHz · Parallel T=64 FP16 Spleeter + 11 dB DF3 Polish · WebGL2 Video Lip-Sync</span>
         </div>
       </footer>
     </div>

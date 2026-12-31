@@ -1,4 +1,4 @@
-// Keep Voice Live v1.1.0 — Minimal MV3 Popup Controller (GPL-3.0-or-later)
+// Keep Voice Live v1.2.0 — Minimal MV3 Popup Controller (GPL-3.0-or-later)
 // Shared across desktop MV3 extension builds with strict browser-neutral UI copy.
 "use strict";
 
@@ -17,6 +17,9 @@ const modeLiveBtn = document.getElementById("modeLiveBtn");
 const modeMusicBtn = document.getElementById("modeMusicBtn");
 const modeLatencyMeta = document.getElementById("modeLatencyMeta");
 const modeHint = document.getElementById("modeHint");
+const videoSyncCard = document.getElementById("videoSyncCard");
+const videoSyncToggle = document.getElementById("videoSyncToggle");
+const videoSyncHint = document.getElementById("videoSyncHint");
 const sideCutCard = document.getElementById("sideCutCard");
 const sideCutToggle = document.getElementById("sideCutToggle");
 const sideCutHint = document.getElementById("sideCutHint");
@@ -31,9 +34,15 @@ let latestState = {
   currentActiveTabId: null,
   sideCutEnabled: true,
   processingMode: "live",
+  videoSyncEnabled: false,
   activeTier: "tier1-df3",
   modelCacheState: "idle",
   modelDownloadPct: 0,
+  spleeterBackend: null,
+  df3PolishActive: false,
+  measuredAudioDelayMs: 0,
+  estimatedDeltaMs: 0,
+  videoSyncState: "off",
   workerStallTripped: false,
   watchdogReason: null,
   drmSilentInput: false,
@@ -46,6 +55,37 @@ function truncateCodePoints(str, maxLen) {
   const chars = Array.from(String(str || ""));
   if (chars.length <= maxLen) return chars.join("");
   return `${chars.slice(0, maxLen).join("")}…`;
+}
+
+function describeVideoSyncHint(s, tier2Active) {
+  if (!s.videoSyncEnabled) {
+    return "Delays HTML5 video frames locally to match Heavy Music vocal timing.";
+  }
+  if (!tier2Active) {
+    return "Enabled · activates automatically when Heavy Music separation starts on a video.";
+  }
+  switch (s.videoSyncState) {
+    case "syncing": {
+      const ms = Math.round(s.measuredAudioDelayMs || s.estimatedDeltaMs || 285);
+      return `Active · delaying video by ${ms} ms for lip-sync.`;
+    }
+    case "no-video":
+      return "Audio-only tab — video frame delay not needed.";
+    case "bypassed-drm":
+      return "DRM-protected video stream — video frame delay bypassed automatically.";
+    case "bypassed-live":
+      return "Live stream element — video frame delay bypassed.";
+    case "bypassed-cors":
+      return "Cross-origin video surface — video frame delay bypassed safely.";
+    case "bypassed-pip":
+      return "Picture-in-Picture or direct video fullscreen — frame delay paused.";
+    case "bypassed-context-lost":
+      return "Graphics context unavailable — showing native video frame.";
+    case "permission-needed":
+      return "Toggle off and back on to grant optional tab video sync access.";
+    default:
+      return "Preparing local HTML5 video lip-sync buffer…";
+  }
 }
 
 function renderModeControls(s) {
@@ -68,13 +108,24 @@ function renderModeControls(s) {
     modeLatencyMeta.textContent = "SHA-256";
     modeHint.textContent = "Verifying local music model checksum before switching…";
   } else if (tier2Active) {
-    modeLatencyMeta.textContent = "Stereo · ~0.7s";
-    modeHint.textContent =
-      "Dual-stem neural music separator active (true stereo vocals, zero dry bleed).";
+    const delaySec = ((s.measuredAudioDelayMs || s.estimatedDeltaMs || 295) / 1000).toFixed(2);
+    modeLatencyMeta.textContent =
+      s.videoSyncEnabled && s.videoSyncState === "syncing"
+        ? "Lip-Synced · Stereo"
+        : `Stereo · ~${delaySec}s`;
+    modeHint.textContent = s.df3PolishActive
+      ? "Dual-stem T=64 separator + DeepFilterNet3 residual polish active (true stereo)."
+      : "Dual-stem T=64 neural music separator active (true stereo vocals, zero dry bleed).";
   } else {
-    modeLatencyMeta.textContent = "~0.7s buffer";
+    modeLatencyMeta.textContent = "~0.28–0.41s";
     modeHint.textContent =
-      "Deep neural music removal for videos (~20 MB one-time local cache).";
+      "Low-latency dual-stem neural music removal (~39 MB one-time local cache).";
+  }
+
+  if (videoSyncCard && videoSyncToggle && videoSyncHint) {
+    videoSyncCard.style.display = isMusicMode ? "flex" : "none";
+    videoSyncToggle.checked = Boolean(s.videoSyncEnabled);
+    videoSyncHint.textContent = describeVideoSyncHint(s, tier2Active);
   }
 
   sideCutToggle.checked = s.sideCutEnabled !== false;
@@ -220,6 +271,46 @@ modeMusicBtn.addEventListener("click", () => {
     processingMode: "music",
   });
 });
+
+if (videoSyncToggle) {
+  videoSyncToggle.addEventListener("change", () => {
+    const wantSync = videoSyncToggle.checked;
+    if (!wantSync) {
+      void extApi.runtime.sendMessage({
+        type: "SET_CONFIG",
+        videoSyncEnabled: false,
+      });
+      return;
+    }
+
+    // Request optional `scripting` permission synchronously inside the click/change user gesture
+    const permRequest =
+      extApi.permissions && typeof extApi.permissions.request === "function"
+        ? extApi.permissions.request({ permissions: ["scripting"] })
+        : Promise.resolve(true);
+
+    void permRequest
+      .catch(() =>
+        extApi.permissions && typeof extApi.permissions.contains === "function"
+          ? extApi.permissions.contains({ permissions: ["scripting"] })
+          : false
+      )
+      .then((granted) => {
+        if (!granted) {
+          videoSyncToggle.checked = false;
+          if (videoSyncHint) {
+            videoSyncHint.textContent =
+              "Optional video sync permission was declined — audio separation remains active.";
+          }
+          return;
+        }
+        void extApi.runtime.sendMessage({
+          type: "SET_CONFIG",
+          videoSyncEnabled: true,
+        });
+      });
+  });
+}
 
 sideCutToggle.addEventListener("change", () => {
   void extApi.runtime.sendMessage({
